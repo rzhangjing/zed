@@ -43,7 +43,7 @@ use glam::{Mat4, Vec3};
 
 use crate::gpu::GpuContext;
 use crate::math::camera::{GlobeView, PlaneCamera};
-use crate::math::geo::{Ellipsoid, lonlat_to_plane, plane_to_lonlat};
+use crate::math::geo::{EARTH_CIRCUMFERENCE, Ellipsoid, lonlat_to_plane, plane_to_lonlat};
 use crate::scene::SceneMode;
 use crate::scene::icons::demo_altitude;
 
@@ -748,6 +748,13 @@ fn normalize_lon(lon: f64) -> f64 {
     }
 }
 
+/// The equivalent of `lon` closest to `reference`: the longitude unwrapping a
+/// shape needs so a ring crossing the antimeridian is built from continuous
+/// degrees instead of being drawn the long way round.
+fn nearest_lon(lon: f64, reference: f64) -> f64 {
+    lon + 360.0 * ((reference - lon) / 360.0).round()
+}
+
 /// CPU-side tessellation result: three batches, ready for one upload each.
 #[derive(Clone, Debug, Default)]
 pub struct PlotGeometry {
@@ -757,6 +764,33 @@ pub struct PlotGeometry {
 }
 
 impl PlotGeometry {
+    /// X extent `[min, max]` of the three batches in anchored plane metres.
+    /// Only meaningful for [`SceneMode::Plane`] geometry (`z = 0`); globe
+    /// vertices are absolute ECEF.
+    fn x_bounds(&self) -> [f64; 2] {
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        let mut include = |x: f32| {
+            min = min.min(x as f64);
+            max = max.max(x as f64);
+        };
+        for vertex in &self.fill {
+            include(vertex.position[0]);
+        }
+        for line in &self.lines {
+            include(line.a[0]);
+            include(line.b[0]);
+        }
+        for point in &self.points {
+            include(point.center[0]);
+        }
+        if min.is_finite() {
+            [min, max]
+        } else {
+            [0.0, 0.0]
+        }
+    }
+
     /// The demo batches, without a document. Kept as the shape-only entry point
     /// (acceptance tooling and the tests use it); [`Self::from_document`] is what
     /// the live scene rebuilds through.
@@ -1069,7 +1103,12 @@ impl Projector {
     }
 
     /// Local east/north metres of a geographic point relative to `center`.
+    ///
+    /// The longitude is first unwrapped towards `center`, so a ring that
+    /// crosses the antimeridian produces continuous local offsets rather than
+    /// the long way round the world.
     fn local(&self, lon: f64, lat: f64, center: [f64; 2]) -> [f64; 2] {
+        let lon = nearest_lon(lon, center[0]);
         match self.mode {
             SceneMode::Plane => {
                 let point = lonlat_to_plane(lon, lat);
@@ -1171,18 +1210,21 @@ fn arc_offsets(radius_m: f64, start_deg: f64, end_deg: f64, segments: usize) -> 
         .collect()
 }
 
+/// Longitude/latitude centre of a ring, using a circular mean so a ring that
+/// straddles the antimeridian lands on the seam (180°) instead of 0°.
 pub(crate) fn ring_center(ring: &[[f64; 2]]) -> [f64; 2] {
     if ring.is_empty() {
         return [0.0, 0.0];
     }
+    let reference = ring[0][0];
     let mut lon = 0.0;
     let mut lat = 0.0;
     for point in ring {
-        lon += point[0];
+        lon += nearest_lon(point[0], reference);
         lat += point[1];
     }
     let count = ring.len() as f64;
-    [lon / count, lat / count]
+    [normalize_lon(lon / count), lat / count]
 }
 
 /// Convert a geographic path into local east/north metres around `center`.
@@ -1288,10 +1330,43 @@ pub struct PlotScene {
     /// 2D render origin in plane metres; the plot uniform shifts the plane
     /// camera by `anchor - camera ground point`.
     pub anchor_plane: [f64; 2],
+    /// Plane-mode x extent `[min, max]` of the three batches, in metres relative
+    /// to `anchor_plane`. Used to decide which world copies to draw when the
+    /// view straddles the antimeridian.
+    plane_x_bounds: [f64; 2],
     document: PlotDocument,
     built: Option<(SceneMode, Ellipsoid)>,
     /// Set by every document edit; forces the next [`Self::update`] to rebuild.
     dirty: bool,
+}
+
+/// Plane x offsets of the world copies whose geometry intersects the view.
+///
+/// `x_bounds` is the extent of the plot batches relative to `anchor_plane`, so
+/// the absolute extent is `anchor_plane[0] + x_bounds`. A copy is drawn when
+/// that extent, shifted by a whole world circumference, overlaps the visible
+/// x range. Kept free-standing (rather than a `PlotScene` method) so the culling
+/// can be unit tested without a GPU.
+pub(crate) fn world_copies_in_view(
+    anchor_plane: [f64; 2],
+    x_bounds: [f64; 2],
+    camera: &PlaneCamera,
+    aspect: f64,
+) -> Vec<f64> {
+    let half_width = camera.half_extent(aspect).0;
+    let center_x = lonlat_to_plane(camera.center_lon, camera.center_lat)[0];
+    let view_min = center_x - half_width;
+    let view_max = center_x + half_width;
+    let min_x = anchor_plane[0] + x_bounds[0];
+    let max_x = anchor_plane[0] + x_bounds[1];
+    let mut offsets = Vec::with_capacity(3);
+    for copy in -1..=1 {
+        let offset = copy as f64 * EARTH_CIRCUMFERENCE;
+        if max_x + offset >= view_min && min_x + offset <= view_max {
+            offsets.push(offset);
+        }
+    }
+    offsets
 }
 
 impl PlotScene {
@@ -1316,6 +1391,7 @@ impl PlotScene {
             point_instance_count: 0,
             stats: PlotStats::default(),
             anchor_plane: lonlat_to_plane(DEMO_CENTER_LON, DEMO_CENTER_LAT),
+            plane_x_bounds: [0.0, 0.0],
             document,
             built: None,
             dirty: true,
@@ -1353,6 +1429,11 @@ impl PlotScene {
         }
         let started = std::time::Instant::now();
         let geometry = PlotGeometry::from_document(&self.document, mode, ellipsoid);
+        self.plane_x_bounds = if mode == SceneMode::Plane {
+            geometry.x_bounds()
+        } else {
+            [0.0, 0.0]
+        };
         let tessellate_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         self.fill_buffer = dynamic_vertex_buffer(
@@ -1464,9 +1545,21 @@ impl PlotScene {
     /// matrix shifted so the anchor-relative vertices land on the same ground
     /// point the camera looks at.
     pub fn camera_plane(&self, camera: &PlaneCamera, aspect: f64, screen: [f32; 2]) -> PlotCamera {
+        self.camera_plane_at(camera, aspect, screen, 0.0)
+    }
+
+    /// [`Self::camera_plane`] shifted by `offset_m` along plane x, one per world
+    /// copy when the view straddles the antimeridian.
+    pub fn camera_plane_at(
+        &self,
+        camera: &PlaneCamera,
+        aspect: f64,
+        screen: [f32; 2],
+        offset_m: f64,
+    ) -> PlotCamera {
         let ground = lonlat_to_plane(camera.center_lon, camera.center_lat);
         let shift = Vec3::new(
-            (self.anchor_plane[0] - ground[0]) as f32,
+            (self.anchor_plane[0] + offset_m - ground[0]) as f32,
             (self.anchor_plane[1] - ground[1]) as f32,
             0.0,
         );
@@ -1476,6 +1569,20 @@ impl PlotScene {
             screen,
             depth_bias: plane_depth_bias(camera.height, camera.near),
         }
+    }
+
+    /// Plane x extent of the batches, in metres relative to `anchor_plane`.
+    pub fn plane_x_bounds(&self) -> [f64; 2] {
+        self.plane_x_bounds
+    }
+
+    /// Plane x offsets of the world copies whose geometry intersects the view.
+    ///
+    /// The camera centre is clamped to ±180°, so a view spans under two worlds
+    /// and at most two copies of the anchored plot can be visible at once. An
+    /// empty result means the whole overlay is off screen.
+    pub fn plane_copy_offsets(&self, camera: &PlaneCamera, aspect: f64) -> Vec<f64> {
+        world_copies_in_view(self.anchor_plane, self.plane_x_bounds, camera, aspect)
     }
 
     /// Resolve the shared plot uniform for the 3D globe. Vertices are already
@@ -1556,6 +1663,102 @@ mod tests {
             assert!(geometry.points.iter().all(|point| point.center[3] >= 4.0));
             assert!(geometry.points.iter().all(|point| point.color[3] > 0.0));
         }
+    }
+
+    #[test]
+    fn nearest_lon_chooses_the_short_way_across_the_seam() {
+        assert_eq!(nearest_lon(10.0, 5.0), 10.0);
+        assert_eq!(nearest_lon(-179.0, 179.0), 181.0);
+        assert_eq!(nearest_lon(179.0, -179.0), -181.0);
+        assert_eq!(nearest_lon(-170.0, 175.0), 190.0);
+    }
+
+    #[test]
+    fn ring_center_lands_on_the_antimeridian() {
+        let ring = [[179.0, 10.0], [-179.0, 10.6], [-178.0, 9.4]];
+        let center = ring_center(&ring);
+        // Circular mean of 179 / 181 / 182 normalises back onto the west side.
+        assert!(
+            (center[0] - -179.333_333_333).abs() < 1.0e-6,
+            "centre lon {}",
+            center[0]
+        );
+        assert!(
+            (center[1] - 10.0).abs() < 1.0e-9,
+            "centre lat {}",
+            center[1]
+        );
+        // Unwrapped around that centre the ring spans two degrees, not 358.
+        let span = nearest_lon(-179.0, center[0]) - nearest_lon(179.0, center[0]);
+        assert!((span - 2.0).abs() < 1.0e-9, "ring spans {span}°");
+    }
+
+    #[test]
+    fn polyline_across_the_antimeridian_takes_the_seam() {
+        let shapes = DemoShapes {
+            points: Vec::new(),
+            polylines: vec![GeoPolyline {
+                points: vec![[179.0, 10.0], [-179.0, 10.0]],
+                width_px: 2.0,
+                color: [1.0, 1.0, 1.0, 1.0],
+            }],
+            polygons: Vec::new(),
+            sectors: Vec::new(),
+        };
+        let geometry = PlotGeometry::from_shapes(&shapes, SceneMode::Plane, Ellipsoid::WGS84);
+        assert_eq!(geometry.lines.len(), 1, "one two-point segment");
+        let line = &geometry.lines[0];
+        let dx = (line.b[0] - line.a[0]).abs() as f64;
+        let expected = 2.0_f64.to_radians() * EARTH_RADIUS;
+        assert!(
+            (dx - expected).abs() < 1_000.0,
+            "segment spans {dx:.0} m, expected the 2° seam crossing ({expected:.0} m)"
+        );
+    }
+
+    #[test]
+    fn plane_bounds_cover_every_layer() {
+        let shapes = DemoShapes {
+            points: Vec::new(),
+            polylines: vec![GeoPolyline {
+                points: vec![[179.0, 10.0], [-179.0, 10.0]],
+                width_px: 2.0,
+                color: [1.0, 1.0, 1.0, 1.0],
+            }],
+            polygons: Vec::new(),
+            sectors: Vec::new(),
+        };
+        let geometry = PlotGeometry::from_shapes(&shapes, SceneMode::Plane, Ellipsoid::WGS84);
+        let bounds = geometry.x_bounds();
+        assert!(bounds[0] < bounds[1], "bounds {bounds:?} should be a range");
+        assert!(
+            (bounds[1] - bounds[0]) < 4.0_f64.to_radians() * EARTH_RADIUS,
+            "bounds {bounds:?} should stay near the seam"
+        );
+    }
+
+    #[test]
+    fn no_world_copy_is_drawn_when_the_view_leaves_the_plot() {
+        // Regression: the offscreen path clamped the copy count to one, so a
+        // stale uniform kept drawing the demo shapes at the screen edge after a
+        // pan took the view away from them.
+        let anchor = lonlat_to_plane(DEMO_CENTER_LON, DEMO_CENTER_LAT);
+        let bounds = PlotGeometry::demo(SceneMode::Plane, Ellipsoid::WGS84).x_bounds();
+        let mut camera = PlaneCamera::default();
+        camera.height = 12_394_150.0;
+        camera.center_lon = -70.6677;
+        camera.center_lat = 20.0;
+        camera.clamp_center();
+        assert!(
+            world_copies_in_view(anchor, bounds, &camera, 16.0 / 9.0).is_empty(),
+            "the plot is on the far side of the world"
+        );
+
+        // The plot's own longitude still produces exactly one copy.
+        camera.center_lon = 120.0;
+        let offsets = world_copies_in_view(anchor, bounds, &camera, 16.0 / 9.0);
+        assert_eq!(offsets.len(), 1);
+        assert_eq!(offsets[0], 0.0);
     }
 
     #[test]

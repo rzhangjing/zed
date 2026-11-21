@@ -61,6 +61,12 @@ impl Renderer {
         self.plot.set_camera(gpu, camera);
     }
 
+    /// One plot camera per visible world copy (2D only): each copy needs its own
+    /// uniform, and a copy without a camera is skipped.
+    pub fn set_plot_cameras(&self, gpu: &GpuContext, cameras: &[PlotCamera]) {
+        self.plot.set_cameras(gpu, cameras);
+    }
+
     pub fn upload_tiles(&mut self, gpu: &GpuContext, plane: &crate::scene::plane::PlaneScene) {
         self.tile
             .upload(gpu, plane.instance_bytes(), plane.instances.len());
@@ -79,6 +85,7 @@ impl Renderer {
         plot: &PlotScene,
         icons: &IconDemo,
         globe: &GlobeScene,
+        plot_copies: usize,
     ) {
         let color_attachments = [Some(wgpu::RenderPassColorAttachment {
             view: color_view,
@@ -114,21 +121,21 @@ impl Renderer {
         match mode {
             SceneMode::Plane => {
                 self.tile.draw(&mut pass);
-                self.plot.draw(&mut pass, plot);
+                self.plot.draw(&mut pass, plot, plot_copies);
                 self.icon.draw(&mut pass, &icons.buffer);
             }
             SceneMode::Globe => {
                 self.globe.draw(&mut pass, globe);
-                self.plot.draw(&mut pass, plot);
+                self.plot.draw(&mut pass, plot, plot_copies);
                 self.icon.draw(&mut pass, &icons.buffer);
             }
         }
     }
 
-    /// Draw calls per frame: the base map (tile or globe) + three plot layers +
-    /// icons. A plot layer with no geometry skips its draw, so this is the
-    /// fixed upper bound the report quotes.
-    pub fn draw_calls(_mode: SceneMode) -> u32 {
-        5
+    /// Draw calls per frame: the base map (tile or globe) + three plot layers per
+    /// world copy + icons. A plot layer with no geometry skips its draw, so this
+    /// is the fixed upper bound the report quotes.
+    pub fn draw_calls(_mode: SceneMode, plot_copies: usize) -> u32 {
+        2 + 3 * plot_copies.max(1) as u32
     }
 }

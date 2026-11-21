@@ -9,8 +9,8 @@ rotated icons.
 
 | Area | Details |
 | --- | --- |
-| 3D globe | WGS84 ellipsoid, WebMercator imagery tiles, quadtree LOD (screen-space error), frustum + horizon culling, skirts, polar cap; one merged indexed draw |
-| 2D map | Plate Carrée plane rendered as a **3D scene** (perspective camera, z = 0 plane), instanced tile quads, one draw; `Tab` switches 2D↔3D preserving center/zoom |
+| 3D globe | WGS84 ellipsoid, WebMercator imagery tiles, quadtree LOD (screen-space error), frustum + horizon culling, skirts, polar cap; one merged indexed draw; orbit (left drag) plus eye-altitude drag (middle drag) |
+| 2D map | Plate Carrée plane rendered as a **3D scene** (perspective camera, z = 0 plane), instanced tile quads, one draw; `Tab` switches 2D↔3D preserving center/zoom; panning left/right is unlimited (the centre wraps at ±180°) while crossing the antimeridian draws **only the world copies the viewport overlaps**, so east-of-180 content (and west-of-−180 content) stays visible; latitude is clamped so the visible span ends exactly at ±90°; wheel zoom keeps the point under the pointer fixed; zooming out stops when one world (360° of longitude) fills the viewport |
 | Tiles | Imagery providers `xyz` / `tms` / `wms` / `arcgis` / `single`, then local directory, then procedural fallback; 512² RGBA8 `texture_2d_array` with 64 layers (1 world base + 63 LRU); async fetch/decode workers; ≤4 uploads/frame |
 | Vector import | Shapefile (`.shp`) and GeoJSON → the existing batched plot pipeline (points, polylines, polygon fills); one shared palette; startup import with skipped/hole counters |
 | Icons | 1024 instanced textured quads with per-instance quaternion (`T·R·S`), three-axis rotation demo; drawn on the 2D plane and on the WGS84 surface with a tangent frame, one draw each |
@@ -44,12 +44,13 @@ $env:ZED_EW_GIS_OPEN='1'
 | Input | 2D | 3D |
 | --- | --- | --- |
 | Left drag (empty space) | Pan | Orbit (yaw/pitch) |
+| Middle drag | Eye height (drag down = zoom out) | Eye altitude (drag down = climb) |
 | Left click on a plot shape | Select + start dragging that shape | Select + start dragging that shape |
 | Left drag after a shape is grabbed | Move the shape | Move the shape |
 | `Delete` / `Backspace` | Delete the selected shape | Delete the selected shape |
 | `Ctrl+Z` | Undo the last edit (drag or delete) | Undo the last edit |
 | `Esc` | Clear the selection (press again to quit) | Clear the selection (again to quit) |
-| Wheel | Zoom (camera height) | Zoom (distance) |
+| Wheel | Zoom (camera height), anchored at the pointer | Zoom (orbit distance), anchored at the surface point under the pointer |
 | `Tab` | Switch to 3D | Switch to 2D |
 
 Picking is CPU screen-space: layers are tried in the order **point > polyline >
@@ -58,6 +59,46 @@ within `max(size_px / 2, 7 px)`, a line within `width_px / 2 + 5 px`, an area wh
 the cursor is inside its projected outer ring or within `width_px / 2 + 5 px` of
 its edge. On the globe, shapes on the far side of the Earth are skipped by the
 same horizon test the LOD uses.
+
+### Antimeridian and latitude limits
+
+The 2D camera centre wraps into −180°..180° instead of being clamped, so panning
+left or right never stops: crossing the seam keeps the same drag rate and the view
+slides on into the neighbouring world. The *view* may therefore extend past the
+seam: the tile scan runs in unwrapped tile-column space and looks the atlas up
+with `x.rem_euclid(n)`, so only the copies the viewport actually overlaps are
+drawn — never a repeated strip. Plot geometry, imported vectors, MVT features and
+the icon grid use the shortest longitude delta (`nearest_lon`) and are tessellated
+against a circular ring centre, so a line from 170°E to 170°W stays 20° wide
+instead of wrapping the long way. Plot batches are duplicated with a ±360° plane
+offset when the view overlaps a neighbouring copy (up to three uniform slots, no
+extra rebuild). Picking projects to the wrapped copy under the cursor.
+
+Latitude follows the same rule for the *visible span*: `PlaneCamera::clamp_center`
+subtracts the current half-span (from `height · tan(fov/2)`) from 90°, so zooming
+out centres the equator and the top/bottom edges stop exactly at ±90°. WebMercator
+imagery stops at ±85.051128°, so the remaining band is filled from the
+equirectangular layer-0 world map by a polar-cap quad per world copy.
+
+Zooming out stops once the viewport is one world wide: `PlaneCamera::max_height`
+solves `height · tan(fov/2) · aspect = π·R`, so the visible longitude span is
+capped at 360° instead of shrinking the world into empty margins. Because the
+cap depends on the viewport aspect it is re-applied on wheel zoom, on a
+middle-drag height change, on `--zoom`, and every frame (a resize can tighten it),
+and `PLANE_MAX_HEIGHT` remains an absolute ceiling so a viewport narrower than
+tall stops short of 360° rather than growing without bound.
+
+Wheel zoom is anchored at the pointer in both modes, so the geography under the
+mouse does not slide while zooming. In 2D `PlaneCamera::zoom_wheel_at` records
+the world point under the cursor, changes the height, and re-solves the centre
+from that anchor and the new metres-per-pixel. In 3D `GlobeCamera::zoom_wheel_at`
+unprojects the cursor into a ray, intersects the WGS84 ellipsoid for the anchor,
+changes the orbit distance, and then runs Newton on `yaw`/`pitch` (numeric
+Jacobian of the projection, ≤ 12 iterations, 0.25 px tolerance) until the anchor
+projects back onto the same pixel; the numeric Jacobian matters because the
+pixel-per-degree rate grows steeply near the limb, where a constant-rate step
+left several pixels of drift. When the cursor is above the limb no surface point
+exists and the zoom falls back to the plain axial one.
 
 ### Scripted input (screenshots and regression)
 
@@ -73,11 +114,36 @@ cargo run -p ew_gis -- --mode 3d --zoom 8 --frames 14 --click-plot 201 --drag-by
 # document-level edits (no mouse): delete the 200 km circle, then undo it
 cargo run -p ew_gis -- --mode 2d --select-plot 202 --delete-plot --undo-plot `
   --frames 6 --screenshot target\ew_gis_undo.png
+
+# scripted middle-button height drag (+400 px climbs/zooms out) at the seam
+cargo run -p ew_gis -- --mode 3d --height-drag 400 --frames 30 `
+  --screenshot target\ew-3d-height.png
+cargo run -p ew_gis -- --mode 2d --center 180,0 --zoom -2 --frames 30 `
+  --screenshot target\ew-2d-seam.png
+
+# anchored zoom: keep the geography under pixel 1180,260 while zooming in six stops
+cargo run -p ew_gis -- --mode 2d --center 120,30 --zoom 6 --zoom-at 1180,260 `
+  --frames 25 --screenshot target\ew-2d-zoom-anchor.png
+
+# the same gesture on the globe: the anchor is a point on the WGS84 surface
+cargo run -p ew_gis -- --mode 3d --zoom 6 --zoom-at 900,430 `
+  --frames 20 --screenshot target\ew-3d-zoom-anchor.png
+
+# pan across the seam: the same drag keeps moving the map (centre wraps)
+cargo run -p ew_gis -- --mode 2d --center 175,0 --zoom 3 --click-at 800,450 `
+  --drag-by -1800,0 --frames 30 --screenshot target\ew-2d-pan-seam.png
 ```
 
 `--click-at` / `--click-plot` go through the real `MouseInput`/`CursorMoved`
 handlers (press, one intermediate move, release), so the acceptance screenshots
-exercise the same path a user does. `--select-plot N` / `--move-plot DX,DY` /
+exercise the same path a user does. `--height-drag DY` does the same for the
+middle button (press at the viewport centre, half move, full move + release) and
+logs the resulting eye height/altitude; `--center LON,LAT` sets the starting
+centre before the zoom is applied (e.g. `--center 180,0` for the seam) without
+changing the eye height; `--zoom-at X,Y` anchors `--zoom` at that pixel and logs
+the anchor before and after (the world point in 2D, the surface lon/lat plus its
+pixel in 3D; both identical when the anchor holds).
+`--select-plot N` / `--move-plot DX,DY` /
 `--delete-plot` / `--undo-plot` are the deterministic document-level equivalents;
 `N` is the flattened shape index (points 0..199, then polyline 200, polygon 201,
 circle 202, sector 203). `--pick-probe X,Y` logs what a click would hit and
@@ -275,6 +341,11 @@ records straight into its swapchain texture without a readback.
 
 ## Known limitations
 
+- **WMS nodata**: some global layers (e.g. GIBS Blue Marble) return fully
+  transparent pixels in a few-degree band next to ±180°. Tiles and the globe now
+  alpha-blend, so such pixels show the background instead of erasing the frame,
+  but the band itself is imagery the server does not have; the procedural,
+  offline and single-image sources cover the seam without a gap.
 - **Online endpoints**: from this development network the public OSM XYZ,
   OpenTopoMap and ArcGIS REST tile hosts time out, while WMS does work — the live
   online run uses NASA GIBS WMS (and WMS 1.1.1/1.3.0 URL rules are unit-tested).
@@ -316,6 +387,17 @@ records straight into its swapchain texture without a readback.
 | File | Content |
 | --- | --- |
 | `target/ew-gis-imagery-wms-2d.png` | live NASA GIBS WMS tiles, 2D plane |
+| `target/ew-acceptance/2d-seam-online.png` | the same WMS tiles centred on the antimeridian: one extra world copy, no repeat |
+| `target/ew-acceptance/2d-pan-past-seam.png` | scripted −1800 px drag from 175°E: the map keeps sliding past the seam (centre −131.4°) |
+| `target/ew-acceptance/2d-zoom-anchor.png` | `--zoom 6 --zoom-at 1180,260`: the point under the pointer is identical before and after |
+| `target/ew-acceptance/3d-zoom-anchor.png` | `--mode 3d --zoom 6 --zoom-at 900,430`: the surface point picked under the pointer projects back onto (900,430) after a six-stop zoom |
+| `target/ew-acceptance/2d-plot-seam.png` | GeoJSON line + area crossing 180° drawn compactly, Hawaii in the eastern copy |
+| `target/ew-acceptance/3d-height-out.png` / `3d-height-in.png` | scripted middle-button drag: globe seen from the max altitude and from ~4,000 km |
+| `target/ew-acceptance/2d-height-out.png` | middle-button drag in 2D (eye height 9.0 → 23.0 Mm) |
+| `target/ew-acceptance/2d-lat-clamp.png` | `--center 0,89` clamped to 68.3°N so the top edge is exactly +90° |
+| `target/ew-acceptance/2d-world-max.png` | the zoom-out limit: one world exactly fills the viewport width (360° of longitude), letterboxed at the poles |
+| `target/ew-acceptance/2d-world-max-seam.png` | the same limit centred on 180°: the seam runs down the middle and no second world is drawn |
+| `target/ew-acceptance/2d-world-max-panned.png` | dragging at the limit keeps the span at 360°: the map slides, the width never grows |
 | `target/ew-gis-imagery-single-2d.png` | Blue Marble world image as the single provider, 2D |
 | `target/ew-gis-imagery-single-3d.png` | the same single image on the WGS84 globe |
 | `target/ew-gis-vector-2d.png` | imported GeoJSON (3 points, 1 line, 1 polygon), 2D |

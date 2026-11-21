@@ -45,7 +45,9 @@
 use glam::{DMat4, DVec3, DVec4, Mat4, Vec3};
 
 use crate::math::camera::{GlobeCamera, HorizonOccluder, PlaneCamera};
-use crate::math::geo::{EARTH_RADIUS, Ellipsoid, lonlat_to_plane, plane_to_lonlat};
+use crate::math::geo::{
+    EARTH_CIRCUMFERENCE, EARTH_RADIUS, Ellipsoid, lonlat_to_plane, plane_to_lonlat,
+};
 use crate::scene::SceneMode;
 use crate::scene::plot::{
     PlotDocument, ShapeId, ShapeKind, ShapeRef, geodetic_offset, plane_offset, sector_ring,
@@ -89,6 +91,9 @@ pub struct ScreenProjection {
     eye: Option<DVec3>,
     /// 2D render origin in plane metres (the plot vertices are relative to it).
     anchor_plane: [f64; 2],
+    /// 2D camera ground point in plane metres; picks use the world copy nearest
+    /// to it so the antimeridian does not split a shape's hit test.
+    plane_center: [f64; 2],
     occluder: Option<HorizonOccluder>,
 }
 
@@ -118,6 +123,7 @@ impl ScreenProjection {
             screen,
             eye: None,
             anchor_plane,
+            plane_center: ground,
             occluder: None,
         }
     }
@@ -139,21 +145,24 @@ impl ScreenProjection {
             screen,
             eye: Some(eye),
             anchor_plane: [0.0; 2],
+            plane_center: [0.0; 2],
             occluder: Some(HorizonOccluder::new(eye, ellipsoid)),
         }
     }
 
     /// World-space position of a geographic point in the active mode: anchored
     /// plane metres (`z = 0`) or absolute ECEF at the surface.
+    ///
+    /// On the plane the point is shifted by whole worlds until it lands in the
+    /// copy nearest the camera, which is the copy the renderer draws.
     pub fn world(&self, lon: f64, lat: f64) -> DVec3 {
         match self.mode {
             SceneMode::Plane => {
                 let point = lonlat_to_plane(lon, lat);
-                DVec3::new(
-                    point[0] - self.anchor_plane[0],
-                    point[1] - self.anchor_plane[1],
-                    0.0,
-                )
+                let mut x = point[0] - self.anchor_plane[0];
+                let center = self.plane_center[0] - self.anchor_plane[0];
+                x -= ((x - center) / EARTH_CIRCUMFERENCE).round() * EARTH_CIRCUMFERENCE;
+                DVec3::new(x, point[1] - self.anchor_plane[1], 0.0)
             }
             SceneMode::Globe => DVec3::from_array(self.ellipsoid.surface(lon, lat)),
         }

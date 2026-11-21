@@ -287,7 +287,9 @@ pub fn create_tile_pipeline(
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: None,
+                // A WMS layer can return nodata pixels; unblended they would
+                // copy their zero alpha into the target and punch a hole.
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
@@ -382,7 +384,9 @@ pub fn create_globe_pipeline(
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: None,
+                // Same nodata argument as the tile pipeline: a transparent
+                // texel must blend with the background, not erase it.
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),

@@ -54,9 +54,19 @@ pub fn render_rgba(
     icons: &IconDemo,
     globe: &GlobeScene,
     mode: SceneMode,
+    plot_copies: usize,
 ) -> Result<FrameRgba, ScreenshotError> {
     let target = OffscreenTarget::new(&gpu.device, gpu.width, gpu.height, gpu.format);
-    render_rgba_into(gpu, &target, renderer, plot, icons, globe, mode)
+    render_rgba_into(
+        gpu,
+        &target,
+        renderer,
+        plot,
+        icons,
+        globe,
+        mode,
+        plot_copies,
+    )
 }
 
 /// Render the scene into an existing offscreen target and read it back.
@@ -72,6 +82,7 @@ pub fn render_rgba_into(
     icons: &IconDemo,
     globe: &GlobeScene,
     mode: SceneMode,
+    plot_copies: usize,
 ) -> Result<FrameRgba, ScreenshotError> {
     let width = target.width.max(1);
     let height = target.height.max(1);
@@ -89,6 +100,7 @@ pub fn render_rgba_into(
         plot,
         icons,
         globe,
+        plot_copies,
     );
 
     let unpadded_bytes_per_row = width * 4;
@@ -172,9 +184,10 @@ pub fn capture(
     icons: &IconDemo,
     globe: &GlobeScene,
     mode: SceneMode,
+    plot_copies: usize,
     path: &Path,
 ) -> Result<PathBuf, ScreenshotError> {
-    let frame = render_rgba(gpu, renderer, plot, icons, globe, mode)?;
+    let frame = render_rgba(gpu, renderer, plot, icons, globe, mode, plot_copies)?;
 
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {

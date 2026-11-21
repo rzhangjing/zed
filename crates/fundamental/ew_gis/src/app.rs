@@ -24,7 +24,7 @@ use crate::scene::mvt_layer;
 use crate::scene::pick::{self, ScreenProjection};
 use crate::screenshot;
 use crate::tiles::provider::{ImageryOptions, ImageryTag, TileSource};
-use crate::viewer::{Viewer, ViewerKey, ViewerOptions};
+use crate::viewer::{PointerButton, Viewer, ViewerKey, ViewerOptions};
 
 const TITLE_PREFIX: &str = "EW GIS";
 
@@ -56,6 +56,9 @@ pub struct Config {
     pub drag_to: Option<[f64; 2]>,
     /// Scripted release offset relative to the press position.
     pub drag_by: Option<[f64; 2]>,
+    /// Scripted middle-button height drag, in pixels (positive drags down and
+    /// climbs). Runs through the real press/move/release handlers.
+    pub height_drag: Option<f64>,
     /// Select a shape by document ordinal, then edit it without the mouse.
     pub select_plot: Option<usize>,
     /// Translate the selection by this many pixels (document-level edit).
@@ -68,6 +71,10 @@ pub struct Config {
     pub plot_at: u64,
     /// Scripted wheel zoom, in wheel lines (positive zooms in).
     pub zoom: i32,
+    /// Pixel the scripted wheel zoom is anchored at (`--zoom-at X,Y`).
+    pub zoom_at: Option<[f64; 2]>,
+    /// Scripted initial camera centre, in degrees (lon, lat).
+    pub center: Option<[f64; 2]>,
     /// MVT vector tile URL template (`--mvt-url` / `EW_GIS_MVT_URL`).
     pub mvt_url: Option<String>,
     /// MVT local tile root (`--mvt-dir` / `EW_GIS_MVT_DIR`).
@@ -95,6 +102,7 @@ impl Default for Config {
             click_plot: None,
             drag_to: None,
             drag_by: None,
+            height_drag: None,
             select_plot: None,
             move_plot: None,
             delete_plot: false,
@@ -102,6 +110,8 @@ impl Default for Config {
             pick_probe: None,
             plot_at: 2,
             zoom: 0,
+            zoom_at: None,
+            center: None,
             mvt_url: None,
             mvt_dir: None,
             mvt_max_tiles: mvt_layer::DEFAULT_MAX_TILES,
@@ -118,6 +128,7 @@ impl Config {
     /// Is any scripted plot action configured?
     fn scripted_plot(&self) -> bool {
         self.scripted_gesture()
+            || self.height_drag.is_some()
             || self.select_plot.is_some()
             || self.move_plot.is_some()
             || self.delete_plot
@@ -237,6 +248,15 @@ impl Config {
                 value if value.starts_with("--drag-by=") => {
                     config.drag_by = parse_point(&value[10..]);
                 }
+                "--height-drag" => {
+                    if let Some(value) = next().and_then(|value| value.parse().ok()) {
+                        config.height_drag = Some(value);
+                        index += 1;
+                    }
+                }
+                value if value.starts_with("--height-drag=") => {
+                    config.height_drag = value[14..].parse().ok();
+                }
                 "--click-plot" => {
                     if let Some(value) = next().and_then(|value| value.parse().ok()) {
                         config.click_plot = Some(value);
@@ -296,6 +316,24 @@ impl Config {
                     if let Ok(zoom) = value[7..].parse() {
                         config.zoom = zoom;
                     }
+                }
+                "--zoom-at" => {
+                    if let Some(value) = next().and_then(parse_point) {
+                        config.zoom_at = Some(value);
+                        index += 1;
+                    }
+                }
+                value if value.starts_with("--zoom-at=") => {
+                    config.zoom_at = parse_point(&value[10..]);
+                }
+                "--center" => {
+                    if let Some(value) = next().and_then(parse_point) {
+                        config.center = Some(value);
+                        index += 1;
+                    }
+                }
+                value if value.starts_with("--center=") => {
+                    config.center = parse_point(&value[9..]);
                 }
                 "--no-demo" => config.no_demo = true,
                 "--mvt-max-tiles" => {
@@ -629,6 +667,8 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                --click-plot N        press at the projected centre of document shape N\n\
                --drag-to X,Y         release the press here (an absolute drag)\n\
                --drag-by DX,DY       release at press + (DX,DY) pixels\n\
+               --height-drag DY      middle-button drag of DY pixels (positive climbs);\n\
+                                     simulated from the viewport centre\n\
                --select-plot N       select shape N (flattened order: points, lines,\n\
                                      polygons, sectors) without simulating the mouse\n\
                --move-plot DX,DY     translate the selection by this many pixels\n\
@@ -637,6 +677,9 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                --pick-probe X,Y      log which shape a pick at this pixel would hit\n\
                --plot-at N           frame the scripted plot actions run on (default 2)\n\
                --zoom N              scripted wheel zoom, in wheel lines (positive zooms in)\n\
+               --zoom-at X,Y         anchor the scripted zoom at this pixel (2D keeps the\n\
+                                     geographic point under the pointer in place)\n\
+               --center LON,LAT      scripted initial camera centre, degrees (e.g. 180,0 for the seam)\n\
              \n\
              Environment:\n\
                EW_GIS_SCREENSHOT     screenshot path (same as --screenshot)\n\
@@ -663,9 +706,9 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                EW_GIS_GLOBE_TARGET_PX     screen-space LOD target, pixels (64..1024)\n\
                EW_GIS_GLOBE_MAX_Z         deepest quadtree level (3..18)\n\
              \n\
-             Controls: Tab 2D/3D, left drag pan/orbit, click a plot shape to select,\n\
-             drag it to move, Delete/Backspace delete, Ctrl+Z undo, wheel zoom,\n\
-             Esc clear selection (again to quit)."
+             Controls: Tab 2D/3D, left drag pan/orbit, middle drag eye height,\n\
+             click a plot shape to select, drag it to move, Delete/Backspace delete,\n\
+             Ctrl+Z undo, wheel zoom, Esc clear selection (again to quit)."
         );
         return Ok(());
     }
@@ -739,6 +782,9 @@ struct App {
     modifiers: ModifiersState,
     /// Press position of the scripted gesture, once it has fired.
     script_press: Option<[f64; 2]>,
+    /// Press position of the scripted middle-button height drag, once it has
+    /// fired.
+    height_press: Option<[f64; 2]>,
     frame_index: u64,
     frame_stats: FrameStats,
     last_frame: Instant,
@@ -760,6 +806,7 @@ impl App {
             cursor: None,
             modifiers: ModifiersState::empty(),
             script_press: None,
+            height_press: None,
             frame_index: 0,
             frame_stats: FrameStats::new(),
             last_frame: now,
@@ -801,6 +848,8 @@ impl App {
                 mvt_dir: self.config.mvt_dir.clone(),
                 mvt_max_tiles: self.config.mvt_max_tiles,
                 zoom: self.config.zoom,
+                zoom_at: self.config.zoom_at,
+                center: self.config.center,
             },
         )
         .map_err(|error| format!("create viewer: {error}"))?;
@@ -816,7 +865,7 @@ impl App {
             viewer.gpu.width,
             viewer.gpu.height,
             ICON_COUNT,
-            Renderer::draw_calls(viewer.mode),
+            Renderer::draw_calls(viewer.mode, viewer.plot_copies()),
             viewer.globe.config.label(),
             crate::scene::globe::GlobeScene::max_vertices(),
             crate::scene::globe::GlobeScene::max_indices(),
@@ -876,19 +925,30 @@ impl App {
         }
     }
 
-    /// Left button press/release. The press resolves the cursor position first,
-    /// so a click that arrives before any `CursorMoved` still picks correctly.
-    fn pointer_button(&mut self, state: ElementState) {
+    /// Button press/release. The press resolves the cursor position first, so a
+    /// click that arrives before any `CursorMoved` still picks correctly.
+    fn pointer_button(&mut self, state: ElementState, button: PointerButton) {
         let Some(viewer) = self.viewer.as_mut() else {
             return;
         };
         match state {
             ElementState::Pressed => {
                 if let Some(cursor) = self.cursor {
-                    viewer.mouse_down(cursor.x as f32, cursor.y as f32);
+                    viewer.mouse_down_button(cursor.x as f32, cursor.y as f32, button);
                 }
             }
-            ElementState::Released => viewer.mouse_up(),
+            ElementState::Released => viewer.mouse_up_button(button),
+        }
+    }
+
+    /// Map a `winit` button onto the viewer's gesture buttons. Unknown buttons
+    /// (back/forward, pen eraser, ...) are ignored.
+    fn pointer_button_of(button: MouseButton) -> Option<PointerButton> {
+        match button {
+            MouseButton::Left => Some(PointerButton::Left),
+            MouseButton::Middle => Some(PointerButton::Middle),
+            MouseButton::Right => Some(PointerButton::Right),
+            _ => None,
         }
     }
 
@@ -921,7 +981,7 @@ impl App {
                 self.script_press = Some(press);
                 let position = PhysicalPosition::new(press[0], press[1]);
                 self.cursor = Some(position);
-                self.pointer_button(ElementState::Pressed);
+                self.pointer_button(ElementState::Pressed, PointerButton::Left);
             }
         } else if let Some(press) = self.script_press {
             let release = self.script_release_pixel(press);
@@ -936,8 +996,27 @@ impl App {
                 if let Some(target) = release {
                     self.pointer_moved(PhysicalPosition::new(target[0], target[1]));
                 }
-                self.pointer_button(ElementState::Released);
+                self.pointer_button(ElementState::Released, PointerButton::Left);
                 self.script_press = None;
+            }
+        }
+        if let Some(dy) = self.config.height_drag {
+            let centre = [
+                self.config.width as f64 * 0.5,
+                self.config.height as f64 * 0.5,
+            ];
+            if frame == base {
+                self.height_press = Some(centre);
+                self.cursor = Some(PhysicalPosition::new(centre[0], centre[1]));
+                self.pointer_button(ElementState::Pressed, PointerButton::Middle);
+            } else if let Some(press) = self.height_press {
+                if frame == base + 1 {
+                    self.pointer_moved(PhysicalPosition::new(press[0], press[1] + dy * 0.5));
+                } else if frame == base + 2 {
+                    self.pointer_moved(PhysicalPosition::new(press[0], press[1] + dy));
+                    self.pointer_button(ElementState::Released, PointerButton::Middle);
+                    self.height_press = None;
+                }
             }
         }
     }
@@ -1116,7 +1195,7 @@ impl App {
             plot.rebuilds,
             plot.rebuild_ms,
             plot.tessellate_ms,
-            Renderer::draw_calls(viewer.mode)
+            Renderer::draw_calls(viewer.mode, viewer.plot_copies())
         );
         let mvt_text = viewer.mvt_summary();
         match viewer.mode {
@@ -1133,7 +1212,7 @@ impl App {
                     if avg > 0.0 { 1000.0 / avg } else { 0.0 },
                     min,
                     max,
-                    Renderer::draw_calls(viewer.mode),
+                    Renderer::draw_calls(viewer.mode, viewer.plot_copies()),
                     stats.visible_tiles,
                     stats.exact_tiles,
                     stats.fallback_tiles,
@@ -1158,7 +1237,7 @@ impl App {
                     if avg > 0.0 { 1000.0 / avg } else { 0.0 },
                     min,
                     max,
-                    Renderer::draw_calls(viewer.mode),
+                    Renderer::draw_calls(viewer.mode, viewer.plot_copies()),
                     globe.visible_tiles,
                     globe.exact_tiles,
                     globe.fallback_tiles,
@@ -1285,6 +1364,7 @@ impl App {
                     &viewer.icons,
                     &viewer.globe,
                     viewer.mode,
+                    viewer.plot_copies(),
                     &path,
                 ) {
                     Ok(path) => {
@@ -1374,7 +1454,7 @@ impl App {
                             globe.indices,
                             globe.rebuild_ms,
                             globe.geometry_changed,
-                            Renderer::draw_calls(viewer.mode),
+                            Renderer::draw_calls(viewer.mode, viewer.plot_copies()),
                             self.last_title
                         );
                     }
@@ -1494,8 +1574,8 @@ impl ApplicationHandler for App {
                 self.pointer_moved(position);
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if button == MouseButton::Left {
-                    self.pointer_button(state);
+                if let Some(button) = Self::pointer_button_of(button) {
+                    self.pointer_button(state, button);
                     window.request_redraw();
                 }
             }
@@ -1505,7 +1585,17 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::PixelDelta(position) => (position.y / 60.0) as f32,
                 };
                 if let Some(viewer) = self.viewer.as_mut() {
-                    viewer.wheel(amount);
+                    // Anchor the 2D zoom at the pointer: the point under the
+                    // cursor stays under it, so zooming in on a target does not
+                    // drift it toward the middle of the window.
+                    let cursor = self
+                        .cursor
+                        .map(|position| [position.x as f32, position.y as f32])
+                        .unwrap_or([
+                            self.config.width as f32 * 0.5,
+                            self.config.height as f32 * 0.5,
+                        ]);
+                    viewer.wheel_at(amount, cursor);
                 }
                 window.request_redraw();
             }
@@ -1522,5 +1612,28 @@ impl ApplicationHandler for App {
                 window.request_redraw();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_camera_buttons_map_to_the_viewer() {
+        assert_eq!(
+            App::pointer_button_of(MouseButton::Left),
+            Some(PointerButton::Left)
+        );
+        assert_eq!(
+            App::pointer_button_of(MouseButton::Middle),
+            Some(PointerButton::Middle)
+        );
+        assert_eq!(
+            App::pointer_button_of(MouseButton::Right),
+            Some(PointerButton::Right)
+        );
+        assert_eq!(App::pointer_button_of(MouseButton::Back), None);
+        assert_eq!(App::pointer_button_of(MouseButton::Forward), None);
     }
 }

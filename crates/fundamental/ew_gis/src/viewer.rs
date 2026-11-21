@@ -36,7 +36,7 @@ use crate::data::mvt::MvtSource;
 use crate::gpu::GpuContext;
 use crate::gpu::frame::OffscreenTarget;
 use crate::math::camera::{GlobeCamera, PlaneCamera};
-use crate::math::geo::TileId;
+use crate::math::geo::{EARTH_CIRCUMFERENCE, TileId};
 use crate::render::Renderer;
 use crate::scene::SceneMode;
 use crate::scene::globe::GlobeScene;
@@ -44,9 +44,7 @@ use crate::scene::icons::{ICON_COUNT, IconDemo};
 use crate::scene::mvt_layer::{self, MvtLayer};
 use crate::scene::pick::{self, ScreenProjection};
 use crate::scene::plane::PlaneScene;
-use crate::scene::plot::{
-    DemoShapes, PlotDocument, PlotScene, PlotStats,
-};
+use crate::scene::plot::{DemoShapes, PlotDocument, PlotScene, PlotStats};
 use crate::screenshot::{self, FrameRgba};
 use crate::tiles::TileSystem;
 use crate::tiles::provider::{ImageryOptions, ProviderConfig, TileSource};
@@ -81,6 +79,10 @@ pub struct ViewerOptions {
     pub mvt_max_tiles: usize,
     /// Scripted wheel zoom applied before the first frame, in wheel lines.
     pub zoom: i32,
+    /// Pixel the scripted zoom is anchored at (`None` = viewport centre).
+    pub zoom_at: Option<[f64; 2]>,
+    /// Scripted initial camera centre, in degrees (lon, lat).
+    pub center: Option<[f64; 2]>,
 }
 
 impl Default for ViewerOptions {
@@ -98,6 +100,8 @@ impl Default for ViewerOptions {
             mvt_dir: None,
             mvt_max_tiles: mvt_layer::DEFAULT_MAX_TILES,
             zoom: 0,
+            zoom_at: None,
+            center: None,
         }
     }
 }
@@ -120,6 +124,18 @@ pub enum ViewerKey {
     Escape,
 }
 
+/// A pointer button the viewer treats as a gesture. The host maps its own
+/// button enum onto this so the viewer stays independent of `winit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerButton {
+    /// Orbit (3D) / pan (2D), or grab a plot shape when one is under the cursor.
+    Left,
+    /// Change the eye height: drag down climbs, drag up descends.
+    Middle,
+    /// Reserved for future bindings; it never moves the camera today.
+    Right,
+}
+
 /// The windowless EW GIS scene.
 pub struct Viewer {
     pub gpu: GpuContext,
@@ -140,8 +156,11 @@ pub struct Viewer {
     pub base_shapes: DemoShapes,
     /// Last cursor position, in the viewer's own pixel coordinates.
     cursor: Option<[f32; 2]>,
-    /// Left button held: the camera pans/orbits unless a shape is grabbed.
-    dragging: bool,
+    /// Button currently held. Left pans/orbits (unless a shape is grabbed);
+    /// middle changes the eye height.
+    drag_button: Option<PointerButton>,
+    /// World copies of the plot geometry drawn this frame (1..=PLOT_COPY_SLOTS).
+    plot_copies: usize,
     started: Instant,
     frames: u64,
 }
@@ -236,18 +255,114 @@ impl Viewer {
             mode: options.mode,
             base_shapes,
             cursor: None,
-            dragging: false,
+            drag_button: None,
+            plot_copies: 1,
             started: Instant::now(),
             frames: 0,
         };
+
+        if let Some([lon, lat]) = options.center {
+            // Scripted initial centre, so acceptance runs can frame the
+            // antimeridian seam or a pole without mouse input. Only the
+            // direction is carried across modes: the globe camera keeps its own
+            // distance, so `--center` never changes the eye height.
+            viewer.plane_camera.center_lon = lon;
+            viewer.plane_camera.center_lat = lat;
+            viewer.plane_camera.clamp_center();
+            viewer.globe_camera.yaw_deg = viewer.plane_camera.center_lon;
+            viewer.globe_camera.pitch_deg = viewer.plane_camera.center_lat.clamp(-85.0, 85.0);
+            log::info!(
+                "scripted centre -> {:.4}E {:.4}N",
+                viewer.plane_camera.center_lon,
+                viewer.plane_camera.center_lat
+            );
+        }
 
         if options.zoom != 0 {
             // Scripted wheel zoom for acceptance runs, applied before the first
             // frame so the screenshot and the picks share one camera state.
             let steps = options.zoom as f32;
+            let screen = [viewer.gpu.width as f64, viewer.gpu.height as f64];
+            let cursor = options
+                .zoom_at
+                .unwrap_or([screen[0] * 0.5, screen[1] * 0.5]);
+            let before = match viewer.mode {
+                SceneMode::Plane => Some(viewer.plane_camera.world_point_at(cursor, screen)),
+                SceneMode::Globe => None,
+            };
             match viewer.mode {
-                SceneMode::Plane => viewer.plane_camera.zoom_wheel(steps),
-                SceneMode::Globe => viewer.globe_camera.zoom_wheel(steps),
+                SceneMode::Plane => {
+                    // A zoomed-out scripted run still obeys the 360° longitude
+                    // limit, so the screenshot shows what a user would see.
+                    viewer
+                        .plane_camera
+                        .zoom_wheel_at(steps, cursor, screen, viewer.gpu.aspect());
+                }
+                SceneMode::Globe => {
+                    // Pick the surface point under the pointer before the zoom,
+                    // zoom anchored there, then report where that same point
+                    // lands afterwards: the two pixels must agree.
+                    let ellipsoid = viewer.globe.ellipsoid();
+                    let aspect = viewer.gpu.aspect();
+                    let anchor = viewer
+                        .globe_camera
+                        .surface_point_at(cursor, screen, aspect, ellipsoid);
+                    let before_pixel = anchor.and_then(|point| {
+                        viewer
+                            .globe_camera
+                            .project_point(point, aspect, screen, ellipsoid)
+                    });
+                    viewer
+                        .globe_camera
+                        .zoom_wheel_at(steps, cursor, screen, aspect, ellipsoid);
+                    if let (Some(anchor), Some(before_pixel)) = (anchor, before_pixel) {
+                        let after_pixel = viewer
+                            .globe_camera
+                            .project_point(anchor, aspect, screen, ellipsoid);
+                        let (anchor_lon, anchor_lat, _anchor_height) =
+                            ellipsoid.to_geodetic(anchor);
+                        log::info!(
+                            "scripted 3D zoom {:+} at ({:.0},{:.0}): anchor {:.4}E {:.4}N, pixel ({:.1},{:.1}) \
+                             before and ({:.1},{:.1}) after, distance {:.0} m",
+                            options.zoom,
+                            cursor[0],
+                            cursor[1],
+                            anchor_lon,
+                            anchor_lat,
+                            before_pixel[0],
+                            before_pixel[1],
+                            after_pixel.map(|pixel| pixel[0]).unwrap_or(f64::NAN),
+                            after_pixel.map(|pixel| pixel[1]).unwrap_or(f64::NAN),
+                            viewer.globe_camera.distance
+                        );
+                    }
+                }
+            }
+            if let Some(before) = before {
+                let after = viewer.plane_camera.world_point_at(cursor, screen);
+                // The anchor is an absolute plane coordinate, so it is equal
+                // modulo one circumference when the seam sits between the two
+                // readings; compare it that way or the log looks wrong.
+                let wrap = |x: f64| {
+                    let wrapped = x.rem_euclid(EARTH_CIRCUMFERENCE);
+                    if wrapped > EARTH_CIRCUMFERENCE * 0.5 {
+                        wrapped - EARTH_CIRCUMFERENCE
+                    } else {
+                        wrapped
+                    }
+                };
+                log::info!(
+                    "scripted zoom {:+} at ({:.0},{:.0}) -> 2D height {:.0} m; the world point under the \
+                     cursor is ({:.0}, {:.0}) m before and ({:.0}, {:.0}) m after",
+                    options.zoom,
+                    cursor[0],
+                    cursor[1],
+                    viewer.plane_camera.height,
+                    wrap(before[0]),
+                    before[1],
+                    wrap(after[0]),
+                    after[1]
+                );
             }
             log::info!(
                 "scripted zoom {:+} -> 2D height {:.0} m, 3D distance {:.0} m",
@@ -265,7 +380,7 @@ impl Viewer {
             viewer.gpu.width,
             viewer.gpu.height,
             ICON_COUNT,
-            Renderer::draw_calls(viewer.mode),
+            Renderer::draw_calls(viewer.mode, viewer.plot_copies()),
             viewer.globe.config.label(),
             GlobeScene::max_vertices(),
             GlobeScene::max_indices(),
@@ -317,11 +432,16 @@ impl Viewer {
             }
         }
         self.mode = mode;
+        let eye = match self.mode {
+            SceneMode::Plane => self.plane_camera.height,
+            SceneMode::Globe => self.globe_camera.altitude(),
+        };
         log::info!(
-            "switched to {} (center {:.3}, {:.3})",
+            "switched to {} (center {:.3}, {:.3}, eye {:.0} m)",
             self.mode.label(),
             self.plane_camera.center_lon,
-            self.plane_camera.center_lat
+            self.plane_camera.center_lat,
+            eye
         );
     }
 
@@ -351,8 +471,8 @@ impl Viewer {
         })
     }
 
-    /// Cursor motion: a grabbed shape follows the pointer, otherwise the camera
-    /// pans/orbits.
+    /// Cursor motion: a grabbed shape follows the pointer, otherwise the held
+    /// button decides between pan/orbit (left) and eye-height drag (middle).
     pub fn mouse_move(&mut self, x: f32, y: f32) {
         let cursor = [x, y];
         let anchor = self.plot.document().drag_anchor();
@@ -363,19 +483,34 @@ impl Viewer {
             if let Some(delta) = delta {
                 self.plot.drag_to(delta);
             }
-        } else if self.dragging
+        } else if let Some(button) = self.drag_button
             && let Some(previous) = self.cursor
         {
             let dx = (x - previous[0]) as f64;
             let dy = (y - previous[1]) as f64;
-            match self.mode {
-                SceneMode::Plane => {
-                    self.plane_camera
-                        .pan_pixels(dx, dy, self.gpu.height as f64);
-                }
-                SceneMode::Globe => {
-                    self.globe_camera.orbit_pixels(dx, dy);
-                }
+            match button {
+                PointerButton::Left => match self.mode {
+                    SceneMode::Plane => {
+                        self.plane_camera.pan_pixels(dx, dy, self.gpu.height as f64);
+                        log::debug!(
+                            "pan dx={dx:.1} -> centre {:.4}E {:.4}N height {:.0} m",
+                            self.plane_camera.center_lon,
+                            self.plane_camera.center_lat,
+                            self.plane_camera.height
+                        );
+                    }
+                    SceneMode::Globe => {
+                        self.globe_camera.orbit_pixels(dx, dy);
+                    }
+                },
+                PointerButton::Middle => match self.mode {
+                    SceneMode::Plane => {
+                        self.plane_camera.drag_height(dy);
+                        self.plane_camera.clamp_height(self.gpu.aspect());
+                    }
+                    SceneMode::Globe => self.globe_camera.drag_height(dy),
+                },
+                PointerButton::Right => {}
             }
         }
         self.cursor = Some(cursor);
@@ -384,24 +519,84 @@ impl Viewer {
     /// Left button down at `(x, y)`: pick a shape and start dragging it;
     /// otherwise behave exactly like the camera drag.
     pub fn mouse_down(&mut self, x: f32, y: f32) {
+        self.mouse_down_button(x, y, PointerButton::Left);
+    }
+
+    /// Button down at `(x, y)`. The position is resolved first so a press that
+    /// arrives before any `CursorMoved` still picks the right shape.
+    pub fn mouse_down_button(&mut self, x: f32, y: f32, button: PointerButton) {
         self.mouse_move(x, y);
-        self.press_plot([x, y]);
-        self.dragging = true;
+        if button == PointerButton::Left {
+            self.press_plot([x, y]);
+        }
+        self.drag_button = Some(button);
     }
 
     /// Left button up: finish a shape drag, committing one undo step when it
     /// actually moved.
     pub fn mouse_up(&mut self) {
-        self.dragging = false;
-        self.release_plot();
+        self.mouse_up_button(PointerButton::Left);
     }
 
-    /// Wheel scroll, in lines; positive zooms in.
-    pub fn wheel(&mut self, lines: f32) {
-        match self.mode {
-            SceneMode::Plane => self.plane_camera.zoom_wheel(lines),
-            SceneMode::Globe => self.globe_camera.zoom_wheel(lines),
+    /// Button up: ends the gesture only when it is the button that started it,
+    /// so releasing a stray right click cannot cancel a middle-button drag.
+    pub fn mouse_up_button(&mut self, button: PointerButton) {
+        if self.drag_button != Some(button) {
+            return;
         }
+        if button == PointerButton::Left {
+            self.release_plot();
+        } else if button == PointerButton::Middle {
+            // Logged so a scripted drag can be checked from the console.
+            match self.mode {
+                SceneMode::Plane => {
+                    log::info!(
+                        "middle drag: 2D eye height {:.0} m",
+                        self.plane_camera.height
+                    )
+                }
+                SceneMode::Globe => {
+                    log::info!(
+                        "middle drag: 3D eye altitude {:.0} m",
+                        self.globe_camera.altitude()
+                    )
+                }
+            }
+        }
+        self.drag_button = None;
+    }
+
+    /// Wheel scroll, in lines; positive zooms in. The 2D zoom is anchored at
+    /// `cursor` so the point under the pointer stays put; the globe keeps its
+    /// screen-centred zoom.
+    pub fn wheel_at(&mut self, lines: f32, cursor: [f32; 2]) {
+        match self.mode {
+            SceneMode::Plane => {
+                let screen = [self.gpu.width as f64, self.gpu.height as f64];
+                self.plane_camera.zoom_wheel_at(
+                    lines,
+                    [cursor[0] as f64, cursor[1] as f64],
+                    screen,
+                    self.gpu.aspect(),
+                );
+            }
+            SceneMode::Globe => {
+                let screen = [self.gpu.width as f64, self.gpu.height as f64];
+                self.globe_camera.zoom_wheel_at(
+                    lines,
+                    [cursor[0] as f64, cursor[1] as f64],
+                    screen,
+                    self.gpu.aspect(),
+                    self.globe.ellipsoid(),
+                );
+            }
+        }
+    }
+
+    /// Wheel scroll without a pointer position: zooms about the viewport centre.
+    pub fn wheel(&mut self, lines: f32) {
+        let centre = [self.gpu.width as f32 * 0.5, self.gpu.height as f32 * 0.5];
+        self.wheel_at(lines, centre);
     }
 
     /// Handle one key. Returns whether it did something: `false` means the host
@@ -451,6 +646,10 @@ impl Viewer {
         let screen = [gpu.width as f32, gpu.height as f32];
         match self.mode {
             SceneMode::Plane => {
+                // The zoom-out limit depends on the viewport aspect, which can
+                // change on resize, so it is re-applied before the scene is laid
+                // out rather than only on the input paths.
+                self.plane_camera.clamp_height(gpu.aspect());
                 self.plane.update(
                     &self.plane_camera,
                     &mut self.tiles,
@@ -474,9 +673,28 @@ impl Viewer {
                 // The plot geometry is anchored, not camera relative, so the
                 // rebuild is a no-op unless the mode changed; only the shared
                 // plot uniform is rewritten per frame.
-                self.plot.update(gpu, SceneMode::Plane, self.globe.ellipsoid());
-                let plot_camera = self.plot.camera_plane(&self.plane_camera, gpu.aspect(), screen);
-                self.renderer.set_plot_camera(gpu, &plot_camera);
+                self.plot
+                    .update(gpu, SceneMode::Plane, self.globe.ellipsoid());
+                let offsets = self
+                    .plot
+                    .plane_copy_offsets(&self.plane_camera, gpu.aspect());
+                log::debug!(
+                    "plot offsets {:?} for centre {:.4}E {:.4}N at height {:.0} m (bounds {:?})",
+                    offsets,
+                    self.plane_camera.center_lon,
+                    self.plane_camera.center_lat,
+                    self.plane_camera.height,
+                    self.plot.plane_x_bounds()
+                );
+                let cameras: Vec<_> = offsets
+                    .iter()
+                    .map(|offset| {
+                        self.plot
+                            .camera_plane_at(&self.plane_camera, gpu.aspect(), screen, *offset)
+                    })
+                    .collect();
+                self.plot_copies = cameras.len();
+                self.renderer.set_plot_cameras(gpu, &cameras);
             }
             SceneMode::Globe => {
                 // The view and the LOD traversal both use the ellipsoid from the
@@ -499,11 +717,8 @@ impl Viewer {
                     time,
                 );
                 self.renderer.set_icon_count(ICON_COUNT);
-                self.renderer.set_globe_camera(
-                    gpu,
-                    view.view_proj_f32(),
-                    view.eye_relative,
-                );
+                self.renderer
+                    .set_globe_camera(gpu, view.view_proj_f32(), view.eye_relative);
                 // 3D is optional for MVT: the quadtree leaves are the visible set.
                 // Their count is bounded by `--mvt-max-tiles` before requesting.
                 if let Some(mvt) = self.mvt.as_mut() {
@@ -513,9 +728,11 @@ impl Viewer {
                         sync_mvt_plot(mvt, &self.base_shapes, &mut self.plot);
                     }
                 }
-                self.plot.update(gpu, SceneMode::Globe, self.globe.ellipsoid());
+                self.plot
+                    .update(gpu, SceneMode::Globe, self.globe.ellipsoid());
                 let plot_camera = self.plot.camera_globe(&view, screen);
                 self.renderer.set_plot_camera(gpu, &plot_camera);
+                self.plot_copies = 1;
             }
         }
     }
@@ -538,6 +755,7 @@ impl Viewer {
             &self.plot,
             &self.icons,
             &self.globe,
+            self.plot_copies,
         );
         self.gpu.queue.submit(Some(encoder.finish()));
     }
@@ -558,6 +776,7 @@ impl Viewer {
             &self.icons,
             &self.globe,
             self.mode,
+            self.plot_copies,
         )
         .map_err(|error| format!("render offscreen frame: {error}"))
     }
@@ -565,6 +784,15 @@ impl Viewer {
     /// Frames rendered through [`Viewer::update`].
     pub fn frames(&self) -> u64 {
         self.frames
+    }
+
+    /// World copies of the plot geometry drawn in the last frame (0..=3).
+    ///
+    /// Zero means the view does not overlap any copy, so the plot pass must skip
+    /// its draws entirely — clamping this to one for display purposes is what
+    /// once left a stale uniform drawing the demo shapes at the screen edge.
+    pub fn plot_copies(&self) -> usize {
+        self.plot_copies
     }
 
     // ── HUD fragments ────────────────────────────────────────────────────────
@@ -908,9 +1136,10 @@ mod tests {
         assert_eq!((frame.width, frame.height), (640, 360));
         assert_eq!(frame.bytes.len(), (640 * 360 * 4) as usize);
         assert!(
-            frame.bytes.chunks_exact(4).any(|pixel| pixel[0] > 8
-                || pixel[1] > 8
-                || pixel[2] > 8),
+            frame
+                .bytes
+                .chunks_exact(4)
+                .any(|pixel| pixel[0] > 8 || pixel[1] > 8 || pixel[2] > 8),
             "the frame is entirely black: the scene did not reach the offscreen target"
         );
 

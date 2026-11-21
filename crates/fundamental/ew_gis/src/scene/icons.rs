@@ -8,7 +8,7 @@ use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 
 use crate::gpu::GpuContext;
 use crate::math::camera::{GlobeCamera, PlaneCamera};
-use crate::math::geo::{Ellipsoid, lonlat_to_plane};
+use crate::math::geo::{EARTH_CIRCUMFERENCE, Ellipsoid, lonlat_to_plane};
 
 pub const ICON_COUNT: usize = 1024;
 pub const ICON_TEXTURE_SIZE: u32 = 256;
@@ -139,11 +139,12 @@ impl IconDemo {
 
         for (index, instance) in self.instances.iter_mut().enumerate() {
             let position = self.positions[index];
-            let relative = Vec3::new(
-                (position[0] - center[0]) as f32,
-                (position[1] - center[1]) as f32,
-                altitude,
-            );
+            // Wrap the offset by one world so the icons stay in the copy the
+            // camera looks at instead of jumping a full circumference when the
+            // view crosses the antimeridian.
+            let mut east = position[0] - center[0];
+            east -= (east / EARTH_CIRCUMFERENCE).round() * EARTH_CIRCUMFERENCE;
+            let relative = Vec3::new(east as f32, (position[1] - center[1]) as f32, altitude);
 
             let phase = index as f32;
             let rx = time * 0.58 + phase * 0.137 + (phase * 0.71).sin() * 0.85;
