@@ -1070,19 +1070,23 @@ impl App {
             }
         }
         if let Some(lines) = self.config.wheel
-            && frame == base
+            && frame >= base
+            && frame - base < lines.abs().ceil().max(1.0) as u64
         {
             let cursor = self.config.wheel_at.unwrap_or([
                 self.config.width as f64 * 0.5,
                 self.config.height as f64 * 0.5,
             ]);
             self.cursor = Some(PhysicalPosition::new(cursor[0], cursor[1]));
+            let step = lines.signum();
             if let Some(viewer) = self.viewer.as_mut() {
-                viewer.wheel_at(lines, [cursor[0] as f32, cursor[1] as f32]);
+                viewer.wheel_at(step, [cursor[0] as f32, cursor[1] as f32]);
             }
             self.wheel_easing = true;
             log::info!(
-                "scripted wheel {lines:+.1} at ({:.0},{:.0})",
+                "scripted wheel {step:+.1} (notch {} of {:.0}) at ({:.0},{:.0})",
+                frame - base + 1,
+                lines.abs(),
                 cursor[0],
                 cursor[1]
             );

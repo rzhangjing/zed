@@ -36,7 +36,7 @@ use crate::data::mvt::MvtSource;
 use crate::gpu::GpuContext;
 use crate::gpu::frame::OffscreenTarget;
 use crate::math::camera::{GlobeCamera, PlaneCamera};
-use crate::math::geo::{EARTH_CIRCUMFERENCE, TileId};
+use crate::math::geo::{EARTH_CIRCUMFERENCE, EARTH_RADIUS, TileId};
 use crate::render::Renderer;
 use crate::scene::SceneMode;
 use crate::scene::globe::GlobeScene;
@@ -162,6 +162,10 @@ pub struct Viewer {
     /// Button currently held. Left pans/orbits (unless a shape is grabbed);
     /// middle changes the eye height.
     drag_button: Option<PointerButton>,
+    /// Surface point (ECEF metres) grabbed by a left-press in 3D. While set, the
+    /// drag solves the orbit angles that keep this point under the cursor, so the
+    /// ground follows the mouse exactly instead of at a guessed rate.
+    globe_grab: Option<[f64; 3]>,
     /// World copies of the plot geometry drawn this frame (1..=PLOT_COPY_SLOTS).
     plot_copies: usize,
     /// Wheel zoom in flight: the target eye distance plus the world anchor that
@@ -171,19 +175,47 @@ pub struct Viewer {
     frames: u64,
 }
 
-/// Fraction of the remaining wheel-zoom distance covered per frame. 0.18 puts
-/// ~90% of a notch behind the camera in a dozen frames at any refresh rate,
-/// which reads as a single smooth push instead of a jump.
-const ZOOM_EASE_PER_FRAME: f64 = 0.18;
+/// How long one wheel glide lasts, in seconds. Every event restarts the clock,
+/// so scrolling stops the picture within this window instead of creeping on for
+/// as long as the exponential tail would.
+const ZOOM_GLIDE_SECONDS: f32 = 0.12;
 
-/// Exponential approach used by the wheel ease: `current` covers
-/// [`ZOOM_EASE_PER_FRAME`] of the remaining distance. Kept free-standing so the
-/// smoothing can be tested without a GPU.
-fn ease_towards(current: f64, target: f64) -> f64 {
-    if !current.is_finite() || !target.is_finite() {
-        return current;
+/// Largest number of notches a single wheel event may contribute. Windows
+/// drivers sometimes report a whole burst for one detent; clamping keeps that
+/// from turning one click into a multi-step jump.
+const MAX_WHEEL_LINES_PER_EVENT: f32 = 1.0;
+
+/// Wheel lines that one event contributes, after the burst clamp.
+fn wheel_notches(lines: f32) -> f32 {
+    lines.clamp(-MAX_WHEEL_LINES_PER_EVENT, MAX_WHEEL_LINES_PER_EVENT)
+}
+
+/// Eased-out progress of a wheel glide: 0 at the event, 1 after
+/// [`ZOOM_GLIDE_SECONDS`]. Finishing on a clock is what makes the picture stop
+/// when the wheel stops; an exponential approach would keep creeping for as long
+/// as the frame budget allows.
+fn glide_progress(elapsed_seconds: f32) -> f32 {
+    let clamped = (elapsed_seconds / ZOOM_GLIDE_SECONDS).clamp(0.0, 1.0);
+    1.0 - (1.0 - clamped).powi(3)
+}
+
+/// Eye distance at `progress` of a glide from `start` to `target`.
+///
+/// Geometric interpolation (`start * (target / start)^progress`): each frame
+/// changes the eye height by the same *ratio*, so one notch feels the same at
+/// 20 Mm and at 20 m. A linear step in metres would crawl at orbit range and
+/// overshoot near the ground.
+fn glide_value(start: f64, target: f64, progress: f32) -> f64 {
+    if !start.is_finite() || !target.is_finite() || start <= 0.0 || target <= 0.0 {
+        return target;
     }
-    current + (target - current) * ZOOM_EASE_PER_FRAME
+    if progress >= 1.0 {
+        return target;
+    }
+    if progress <= 0.0 {
+        return start;
+    }
+    start * (target / start).powf(progress as f64)
 }
 
 /// One wheel zoom in flight. The anchor is captured when the wheel event arrives
@@ -191,6 +223,9 @@ fn ease_towards(current: f64, target: f64) -> f64 {
 /// the whole glide instead of only at the end.
 struct ZoomEase {
     cursor: [f32; 2],
+    started: Instant,
+    plane_start: Option<f64>,
+    globe_start: Option<f64>,
     plane_anchor: Option<[f64; 2]>,
     globe_anchor: Option<[f64; 3]>,
     plane_height: Option<f64>,
@@ -289,6 +324,7 @@ impl Viewer {
             base_shapes,
             cursor: None,
             drag_button: None,
+            globe_grab: None,
             plot_copies: 1,
             zoom_ease: None,
             started: Instant::now(),
@@ -468,6 +504,7 @@ impl Viewer {
             }
         }
         self.mode = mode;
+        self.globe_grab = None;
         let eye = match self.mode {
             SceneMode::Plane => self.plane_camera.height,
             SceneMode::Globe => self.globe_camera.altitude(),
@@ -540,9 +577,33 @@ impl Viewer {
                         );
                     }
                     SceneMode::Globe => {
-                        self.globe_camera.orbit_pixels(dx, dy);
+                        // Drag the grabbed surface point with the cursor. A fixed
+                        // degrees-per-pixel rate cannot match, because the
+                        // projection scale changes with the eye height and with
+                        // the distance from the disc centre; solving for the
+                        // anchor keeps the terrain under the mouse. Rotating by
+                        // the projected rate is the fallback for when the anchor
+                        // leaves the visible disc (behind the horizon, past the
+                        // pitch limit).
+                        let screen = [self.gpu.width as f64, self.gpu.height as f64];
+                        let cursor64 = [x as f64, y as f64];
+                        let recentered = self.globe_grab.is_some_and(|anchor| {
+                            self.globe_camera.try_recenter_on(
+                                anchor,
+                                cursor64,
+                                screen,
+                                self.gpu.aspect(),
+                                self.globe.ellipsoid(),
+                            )
+                        });
+                        if !recentered {
+                            self.globe_grab = None;
+                            self.globe_camera
+                                .orbit_pixels(dx, dy, self.gpu.height as f64);
+                        }
                         log::debug!(
-                            "orbit dx={dx:.1} dy={dy:.1} -> yaw {:.2} pitch {:.2}",
+                            "orbit dx={dx:.1} dy={dy:.1} grabbed={} -> yaw {:.2} pitch {:.2}",
+                            self.globe_grab.is_some(),
                             self.globe_camera.yaw_deg,
                             self.globe_camera.pitch_deg
                         );
@@ -573,6 +634,16 @@ impl Viewer {
         self.mouse_move(x, y);
         if button == PointerButton::Left {
             self.press_plot([x, y]);
+            if self.mode == SceneMode::Globe {
+                // Grab the terrain under the press so the drag can carry it with
+                // the cursor instead of spinning at a guessed rate.
+                let ellipsoid = self.globe.ellipsoid();
+                let screen = [self.gpu.width as f64, self.gpu.height as f64];
+                self.globe_grab = self
+                    .globe_camera
+                    .surface_point_at([x as f64, y as f64], screen, self.gpu.aspect(), ellipsoid)
+                    .filter(|point| !self.globe_camera.anchor_is_near_limb(*point, ellipsoid));
+            }
         }
         self.drag_button = Some(button);
     }
@@ -591,6 +662,24 @@ impl Viewer {
         }
         if button == PointerButton::Left {
             self.release_plot();
+            if let (Some(anchor), Some(cursor)) = (self.globe_grab, self.cursor) {
+                let screen = [self.gpu.width as f64, self.gpu.height as f64];
+                if let Some(pixel) = self.globe_camera.project_point(
+                    anchor,
+                    self.gpu.aspect(),
+                    screen,
+                    self.globe.ellipsoid(),
+                ) {
+                    log::debug!(
+                        "globe drag released: anchor at ({:.1},{:.1}), cursor ({:.1},{:.1})",
+                        pixel[0],
+                        pixel[1],
+                        cursor[0],
+                        cursor[1]
+                    );
+                }
+            }
+            self.globe_grab = None;
         } else if button == PointerButton::Middle {
             // Logged so a scripted drag can be checked from the console.
             match self.mode {
@@ -612,10 +701,19 @@ impl Viewer {
     }
 
     /// Wheel scroll, in lines; positive zooms in. The zoom is anchored at
-    /// `cursor` and eased over [`ZOOM_EASE_SECONDS`] instead of applied in one
-    /// step, so a notched wheel glides rather than jumping; consecutive events
-    /// accumulate into a farther target without restarting the glide.
+    /// `cursor` and glided over [`ZOOM_GLIDE_SECONDS`] instead of applied in one
+    /// step, so a notched wheel glides rather than jumps. The glide interpolates
+    /// the eye *geometrically* — every frame is the same ratio, not the same
+    /// number of metres — and consecutive events accumulate into a farther
+    /// target while restarting the clock, so the picture stops shortly after the
+    /// wheel does.
     pub fn wheel_at(&mut self, lines: f32, cursor: [f32; 2]) {
+        // Some Windows drivers report a whole burst (three lines) for one
+        // detent. Applying that verbatim would jump 3 × the step in a single
+        // event, which is what makes it hard to stop at a wanted zoom level, so
+        // one event counts as at most one notch; a fast scroll arrives as many
+        // events and still accumulates through the eased target.
+        let lines = wheel_notches(lines);
         let screen = [self.gpu.width as f64, self.gpu.height as f64];
         let cursor64 = [cursor[0] as f64, cursor[1] as f64];
         let aspect = self.gpu.aspect();
@@ -631,8 +729,12 @@ impl Viewer {
                 probe.height = base;
                 probe.zoom_wheel(lines);
                 probe.clamp_height(aspect);
+                let here = self.plane_camera.height;
                 self.zoom_ease = Some(ZoomEase {
                     cursor,
+                    started: Instant::now(),
+                    plane_start: Some(here),
+                    globe_start: None,
                     plane_anchor: Some(anchor),
                     globe_anchor: None,
                     plane_height: Some(probe.height),
@@ -656,6 +758,7 @@ impl Viewer {
                 let mut probe = self.globe_camera.clone();
                 probe.distance = base;
                 probe.zoom_wheel(lines);
+                let here = self.globe_camera.distance;
                 log::debug!(
                     "wheel {lines:+.1} at ({cursor64:.0?}), screen {screen:.0?}, anchor {}",
                     anchor.map_or_else(
@@ -669,6 +772,9 @@ impl Viewer {
                 );
                 self.zoom_ease = Some(ZoomEase {
                     cursor,
+                    started: Instant::now(),
+                    plane_start: None,
+                    globe_start: Some(here),
                     plane_anchor: None,
                     globe_anchor: anchor,
                     plane_height: None,
@@ -678,39 +784,61 @@ impl Viewer {
         }
     }
 
-    /// Advance the wheel-zoom glide by one frame and clear it once settled.
+    /// Advance the wheel-zoom glide to `now` and clear it once the clock runs
+    /// out.
     ///
-    /// The step is per frame rather than per second: a frame-time based ease
-    /// jumps by a different amount when the first frames after a wheel event are
-    /// short (warm-up, vsync gaps), which is exactly what reads as a stutter.
-    fn advance_zoom_ease(&mut self) {
+    /// The glide is driven by elapsed time, not by a per-frame fraction: with a
+    /// frame-based tail the picture kept moving for as long as the remaining
+    /// distance took to decay, which reads as "still zooming after I stopped".
+    /// Here every event restarts a [`ZOOM_GLIDE_SECONDS`] clock, so the motion
+    /// always ends that long after the last notch.
+    fn advance_zoom_ease(&mut self, now: Instant) {
         let Some(ease) = self.zoom_ease.take() else {
             return;
         };
+        let elapsed = now.duration_since(ease.started).as_secs_f32();
+        let progress = glide_progress(elapsed);
+        let settled = elapsed >= ZOOM_GLIDE_SECONDS;
         let screen = [self.gpu.width as f64, self.gpu.height as f64];
         let cursor = [ease.cursor[0] as f64, ease.cursor[1] as f64];
         let aspect = self.gpu.aspect();
-        let mut settled = true;
         match self.mode {
             SceneMode::Plane => {
-                if let (Some(target), Some(anchor)) = (ease.plane_height, ease.plane_anchor) {
-                    let next = ease_towards(self.plane_camera.height, target);
-                    settled = (target - next).abs() <= target.abs() * 1.0e-3;
-                    self.plane_camera.height = if settled { target } else { next };
+                if let (Some(start), Some(target)) = (ease.plane_start, ease.plane_height) {
+                    self.plane_camera.height = glide_value(start, target, progress);
                     self.plane_camera.clamp_height(aspect);
-                    self.plane_camera.recenter_on(anchor, cursor, screen);
+                    if let Some(anchor) = ease.plane_anchor {
+                        self.plane_camera.recenter_on(anchor, cursor, screen);
+                        if settled {
+                            let here = self.plane_camera.world_point_at(cursor, screen);
+                            log::debug!(
+                                "2D glide settled at height {:.0} m, anchor ({:.0}, {:.0}) m -> ({:.0}, {:.0}) m",
+                                self.plane_camera.height,
+                                anchor[0],
+                                anchor[1],
+                                here[0],
+                                here[1]
+                            );
+                        }
+                    }
                 }
             }
             SceneMode::Globe => {
-                if let Some(target) = ease.globe_distance {
+                if let (Some(start), Some(target)) = (ease.globe_start, ease.globe_distance) {
                     let before = (
                         self.globe_camera.distance,
                         self.globe_camera.yaw_deg,
                         self.globe_camera.pitch_deg,
                     );
-                    let next = ease_towards(self.globe_camera.distance, target);
-                    settled = (target - next).abs() <= target.abs() * 1.0e-3;
-                    self.globe_camera.distance = if settled { target } else { next };
+                    // Interpolate the altitude, not the orbit distance: the
+                    // distance contains the Earth radius, so a distance ratio
+                    // would give every frame a constant ~R·fold share.
+                    let altitude = glide_value(
+                        (start - EARTH_RADIUS).max(1.0),
+                        (target - EARTH_RADIUS).max(1.0),
+                        progress,
+                    );
+                    self.globe_camera.distance = EARTH_RADIUS + altitude;
                     if let Some(anchor) = ease.globe_anchor {
                         self.globe_camera.recenter_on(
                             anchor,
@@ -721,9 +849,12 @@ impl Viewer {
                         );
                     }
                     log::debug!(
-                        "zoom ease: distance {:.0} -> {:.0}, yaw {:+.3} pitch {:+.3}",
+                        "zoom glide {:.0} -> {:.0} at {:.0} ms: distance {:.0} -> {:.0}, yaw {:+.3} pitch {:+.3}",
                         before.0,
                         self.globe_camera.distance,
+                        elapsed * 1000.0,
+                        start,
+                        target,
                         self.globe_camera.yaw_deg - before.1,
                         self.globe_camera.pitch_deg - before.2
                     );
@@ -788,7 +919,11 @@ impl Viewer {
     /// Both render paths call this once per frame.
     pub fn update(&mut self, time: f32) {
         self.frames += 1;
-        self.advance_zoom_ease();
+        self.advance_zoom_ease(Instant::now());
+        // While a wheel glide is in flight the LOD moves every frame; hold new
+        // tile requests until it ends so one scroll does not fetch a whole
+        // staircase of levels.
+        self.tiles.set_gliding(self.zoom_ease.is_some());
         let gpu = &self.gpu;
         self.tiles.upload_ready(gpu);
         let screen = [gpu.width as f32, gpu.height as f32];
@@ -1252,21 +1387,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wheel_ease_approaches_without_overshooting() {
-        let mut current = 9_000_000.0;
-        let target = 4_000_000.0;
-        let mut previous = current;
-        for _ in 0..40 {
-            current = ease_towards(current, target);
-            assert!(current <= previous, "the ease must not bounce back up");
-            assert!(current >= target, "the ease must not overshoot the target");
-            previous = current;
-        }
-        assert!(
-            (current - target).abs() < target * 1.0e-2,
-            "a dozen frames should be within 1%: {current}"
+    fn wheel_bursts_count_as_one_notch() {
+        assert_eq!(wheel_notches(1.0), 1.0);
+        assert_eq!(wheel_notches(-1.0), -1.0);
+        assert_eq!(
+            wheel_notches(3.0),
+            1.0,
+            "a driver burst must not triple the step"
         );
-        assert!((ease_towards(target, target) - target).abs() < 1.0e-6);
+        assert_eq!(wheel_notches(-120.0), -1.0);
+        assert_eq!(
+            wheel_notches(0.25),
+            0.25,
+            "a precise wheel keeps its fraction"
+        );
+    }
+
+    #[test]
+    fn wheel_glide_is_ratio_based_and_ends_on_the_clock() {
+        // Progress is zero at the event, one after the glide window, and eased
+        // out so the picture decelerates into the target.
+        assert_eq!(glide_progress(0.0), 0.0);
+        assert_eq!(glide_progress(ZOOM_GLIDE_SECONDS), 1.0);
+        assert_eq!(glide_progress(ZOOM_GLIDE_SECONDS * 4.0), 1.0);
+        assert!(glide_progress(ZOOM_GLIDE_SECONDS * 0.5) > 0.5);
+
+        // The interpolation is geometric: equal progress steps are equal ratios,
+        // which is what keeps one notch feeling the same at every altitude.
+        let start = 20_000_000.0;
+        let target = 10_000_000.0;
+        assert!((glide_value(start, target, 0.0) - start).abs() < 1.0e-6);
+        assert!((glide_value(start, target, 1.0) - target).abs() < 1.0e-6);
+        let quarter = glide_value(start, target, 0.25);
+        let half = glide_value(start, target, 0.5);
+        let three_quarter = glide_value(start, target, 0.75);
+        assert!((quarter / start - half / quarter).abs() < 1.0e-9);
+        assert!((half / quarter - three_quarter / half).abs() < 1.0e-9);
+        // Monotone, and never past the target.
+        assert!(start > quarter && quarter > half && half > three_quarter);
+        assert!(three_quarter > target);
+        // Degenerate inputs fall back to the target instead of producing NaN.
+        assert_eq!(glide_value(0.0, target, 0.5), target);
     }
 
     /// The headless viewer builds a real GPU scene and returns a frame of the

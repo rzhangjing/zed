@@ -30,6 +30,10 @@ pub struct TileSystem {
     requested: HashSet<TileId>,
     /// Tiles that failed to load, with the time of the failure.
     failed: HashMap<TileId, Instant>,
+    /// Set while a wheel zoom is gliding: the LOD level changes every frame, so
+    /// issuing requests then would fetch a level that is already obsolete by the
+    /// time it arrives. Requests resume as soon as the glide ends.
+    gliding: bool,
     pub total_uploaded: u64,
     pub total_requested: u64,
     pub last_origin: Option<TileOrigin>,
@@ -84,6 +88,7 @@ impl TileSystem {
             worker: TileWorker::spawn(provider, thread_count),
             requested: HashSet::with_capacity(256),
             failed: HashMap::new(),
+            gliding: false,
             total_uploaded: 0,
             total_requested: 0,
             last_origin: None,
@@ -108,10 +113,20 @@ impl TileSystem {
         }
     }
 
+    /// Tell the system whether a wheel zoom is gliding.
+    ///
+    /// While gliding the visible LOD changes almost every frame, so requesting
+    /// the current level would fetch tiles that are already the wrong level when
+    /// they arrive. The scene keeps drawing the resident parents meanwhile, and
+    /// the request resumes the moment the glide ends.
+    pub fn set_gliding(&mut self, gliding: bool) {
+        self.gliding = gliding;
+    }
+
     /// Queue a tile for background production if it is neither resident nor
     /// already in flight, and its last failure is old enough to retry.
     pub fn request(&mut self, id: TileId) {
-        if self.array.contains(id) || self.requested.contains(&id) {
+        if self.gliding || self.array.contains(id) || self.requested.contains(&id) {
             return;
         }
         if let Some(failed_at) = self.failed.get(&id) {

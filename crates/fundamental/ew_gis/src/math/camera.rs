@@ -38,17 +38,22 @@ pub const HEIGHT_DRAG_E_FOLD_PX: f64 = 320.0;
 
 /// Height change per wheel line in 2D, as an e-folding: one notch multiplies the
 /// eye height by `exp(-0.08)`, i.e. ~8%. Deliberately small — a notched wheel
-/// fires several lines per flick and the viewer eases toward the target height
-/// over `ZOOM_EASE_SECONDS`, so a larger step would read as a jump.
+/// fires several lines per flick and the viewer glides toward the target height
+/// over `ZOOM_GLIDE_SECONDS`, so a larger step would read as a jump.
 pub const PLANE_WHEEL_E_FOLD: f64 = 0.08;
-/// Orbit-distance change per wheel line in 3D (same reasoning as
-/// [`PLANE_WHEEL_E_FOLD`]).
-pub const GLOBE_WHEEL_E_FOLD: f64 = 0.08;
+/// Altitude change per wheel line in 3D: one notch multiplies the eye altitude
+/// (`distance − R`) by `exp(-0.09)`, i.e. ~8.6%. The step is a *ratio* of the
+/// altitude rather than of the orbit distance, because the distance contains the
+/// Earth radius: a distance ratio would always add ≈`R · fold` and one click near
+/// the ground would jump to orbit.
+pub const GLOBE_WHEEL_E_FOLD: f64 = 0.09;
 
-/// Degrees the globe turns per pixel of drag. A full window width is about 80°,
-/// which is roughly Cesium's `rotateEventTypes` rate; the old 0.16°/px turned a
-/// normal flick into what looked like a teleport.
-pub const GLOBE_ORBIT_DEG_PER_PIXEL: f64 = 0.05;
+/// Degrees the globe turns per pixel of drag at the default altitude.
+///
+/// Kept only as the value the scripted/orbit tests and the 1:1 fallback assume:
+/// the live rate comes from [`GlobeCamera::orbit_degrees_per_pixel`], which
+/// matches the cursor as the eye height changes.
+pub const GLOBE_ORBIT_DEG_PER_PIXEL: f64 = 0.11;
 
 /// Displayed latitude limit (degrees). The 2D plane shows exactly the
 /// `[-90, 90]` range: the camera centre is clamped so that the visible span
@@ -296,18 +301,45 @@ impl GlobeCamera {
         plane.clamp_center();
     }
 
-    pub fn orbit_pixels(&mut self, dx: f64, dy: f64) {
-        self.yaw_deg = (self.yaw_deg - dx * GLOBE_ORBIT_DEG_PER_PIXEL).rem_euclid(360.0);
+    /// Degrees the view has to turn so the grabbed surface point moves by one
+    /// pixel.
+    ///
+    /// The point nearest the camera sits `distance - R` from the eye and is
+    /// projected with `f = (h/2)/tan(fov/2)`, so one pixel of cursor travel is
+    /// `(distance - R) / (R * f)` radians of rotation. A fixed rate cannot match
+    /// the cursor: at the default 2.2 R altitude the correct rate is ~0.11°/px,
+    /// while at 0.2 R it is ~0.01°/px, so a constant rate feels either glued or
+    /// twice too fast depending on the zoom. The result is clamped because the
+    /// 1:1 rate goes to zero as the eye reaches the surface.
+    pub fn orbit_degrees_per_pixel(&self, viewport_height: f64) -> f64 {
+        let half_height = (viewport_height.max(1.0)) * 0.5;
+        let focal_px = half_height / (self.fov_y_deg.to_radians() * 0.5).tan();
+        let depth = (self.distance - EARTH_RADIUS).max(EARTH_RADIUS * 0.02);
+        (depth / (EARTH_RADIUS * focal_px))
+            .to_degrees()
+            .clamp(0.01, 0.30)
+    }
+
+    pub fn orbit_pixels(&mut self, dx: f64, dy: f64, viewport_height: f64) {
+        let rate = self.orbit_degrees_per_pixel(viewport_height);
+        self.yaw_deg = (self.yaw_deg - dx * rate).rem_euclid(360.0);
         if self.yaw_deg > 180.0 {
             self.yaw_deg -= 360.0;
         }
-        self.pitch_deg = (self.pitch_deg + dy * GLOBE_ORBIT_DEG_PER_PIXEL).clamp(-85.0, 85.0);
+        self.pitch_deg = (self.pitch_deg + dy * rate).clamp(-85.0, 85.0);
     }
 
+    /// One wheel notch changes the *altitude* by [`GLOBE_WHEEL_E_FOLD`].
+    ///
+    /// Scaling the altitude rather than the orbit distance is what makes every
+    /// notch feel proportional: the distance also contains the Earth radius, so a
+    /// fixed ratio on the distance would always add about `R · fold` ≈ 380 km,
+    /// turning one click near the ground into a jump to orbit.
     pub fn zoom_wheel(&mut self, line_delta: f32) {
         let factor = (-line_delta as f64 * GLOBE_WHEEL_E_FOLD).exp();
+        let altitude = self.altitude() * factor;
         self.distance =
-            (self.distance * factor).clamp(EARTH_RADIUS + GLOBE_MIN_ALTITUDE, GLOBE_MAX_DISTANCE);
+            (EARTH_RADIUS + altitude).clamp(EARTH_RADIUS + GLOBE_MIN_ALTITUDE, GLOBE_MAX_DISTANCE);
     }
 
     /// Wheel zoom anchored at a pixel: the surface point under the pointer stays
@@ -346,9 +378,24 @@ impl GlobeCamera {
         aspect: f64,
         ellipsoid: Ellipsoid,
     ) {
+        let _ = self.try_recenter_on(anchor, cursor, screen, aspect, ellipsoid);
+    }
+
+    /// [`Self::recenter_on`], reporting whether the anchor actually landed under
+    /// the cursor. A drag uses the `false` case to fall back to incremental
+    /// rotation instead of freezing when the grabbed point leaves the visible
+    /// disc.
+    pub fn try_recenter_on(
+        &mut self,
+        anchor: [f64; 3],
+        cursor: [f64; 2],
+        screen: [f64; 2],
+        aspect: f64,
+        ellipsoid: Ellipsoid,
+    ) -> bool {
         let saved = (self.yaw_deg, self.pitch_deg);
         if self.align_anchor(anchor, cursor, screen, aspect, ellipsoid) {
-            return;
+            return true;
         }
         // A large wheel step can throw the anchor hundreds of pixels away, which
         // is outside the basin the damped Newton converges from. Aim straight at
@@ -357,7 +404,7 @@ impl GlobeCamera {
         self.yaw_deg = anchor_lon;
         self.pitch_deg = anchor_lat.clamp(-85.0, 85.0);
         if self.align_anchor(anchor, cursor, screen, aspect, ellipsoid) {
-            return;
+            return true;
         }
         // Neither basin converged (the anchor sits past the pitch limit, say).
         // Keep the new distance but put the aim back: a half-solved pose would
@@ -365,6 +412,7 @@ impl GlobeCamera {
         // zoom is supposed to prevent.
         self.yaw_deg = saved.0;
         self.pitch_deg = saved.1;
+        false
     }
 
     /// Rotate the orbit until `anchor` projects onto `cursor`, within a quarter
@@ -891,19 +939,44 @@ mod tests {
 
     #[test]
     fn orbit_drag_rate_is_calm() {
+        let screen_height = 900.0;
         let mut camera = GlobeCamera::default();
         camera.yaw_deg = 0.0;
-        camera.orbit_pixels(400.0, 0.0);
+        let rate = camera.orbit_degrees_per_pixel(screen_height);
+        camera.orbit_pixels(400.0, 0.0, screen_height);
         assert!(
-            (camera.yaw_deg + 20.0).abs() < 1.0e-9,
-            "a 400 px drag should turn 20°, not {}",
+            (camera.yaw_deg + 400.0 * rate).abs() < 1.0e-9,
+            "a 400 px drag should turn {}°, not {}",
+            400.0 * rate,
             camera.yaw_deg
         );
+        assert!(
+            (0.09..=0.13).contains(&rate),
+            "the default 2.2 R view should turn about 0.11°/px, got {rate}"
+        );
         let mut camera = GlobeCamera::default();
-        camera.orbit_pixels(0.0, -10_000.0);
+        camera.orbit_pixels(0.0, -10_000.0, screen_height);
         assert!(
             (camera.pitch_deg + 85.0).abs() < 1.0e-9,
             "pitch must stop at the pole instead of wrapping"
+        );
+    }
+
+    #[test]
+    fn orbit_rate_follows_the_eye_height() {
+        let screen_height = 900.0;
+        let mut camera = GlobeCamera::default();
+        let far = camera.orbit_degrees_per_pixel(screen_height);
+        camera.distance = EARTH_RADIUS * 1.2;
+        let near = camera.orbit_degrees_per_pixel(screen_height);
+        assert!(
+            near < far * 0.5,
+            "close to the surface one pixel is a smaller turn ({near} vs {far})"
+        );
+        camera.distance = EARTH_RADIUS * 1.0001;
+        assert!(
+            (camera.orbit_degrees_per_pixel(screen_height) - 0.01).abs() < 1.0e-9,
+            "the 1:1 rate must be clamped at the low end"
         );
     }
 

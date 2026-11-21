@@ -9,7 +9,7 @@ rotated icons.
 
 | Area | Details |
 | --- | --- |
-| 3D globe | WGS84 ellipsoid, WebMercator imagery tiles, quadtree LOD (screen-space error), frustum + horizon culling, skirts, polar cap; one merged indexed draw; evenly lit surface (no day/night terminator); orbit (left drag, 0.05°/px) plus eye-altitude drag (middle drag) |
+| 3D globe | WGS84 ellipsoid, WebMercator imagery tiles, quadtree LOD (screen-space error), frustum + horizon culling, skirts, polar cap; one merged indexed draw; evenly lit surface (no day/night terminator); orbit (left drag grabs the ground under the pointer) plus eye-altitude drag (middle drag) |
 | 2D map | Plate Carrée plane rendered as a **3D scene** (perspective camera, z = 0 plane), instanced tile quads, one draw; `Tab` switches 2D↔3D preserving center/zoom; panning left/right is unlimited (the centre wraps at ±180°) while crossing the antimeridian draws **only the world copies the viewport overlaps**, so east-of-180 content (and west-of-−180 content) stays visible; latitude is clamped so the visible span ends exactly at ±90°; wheel zoom keeps the point under the pointer fixed; zooming out stops when one world (360° of longitude) fills the viewport |
 | Tiles | Imagery providers `xyz` / `tms` / `wms` / `arcgis` / `single`, then local directory, then procedural fallback; 512² RGBA8 `texture_2d_array` with 64 layers (1 world base + 63 LRU); async fetch/decode workers; ≤4 uploads/frame |
 | Vector import | Shapefile (`.shp`) and GeoJSON → the existing batched plot pipeline (points, polylines, polygon fills); one shared palette; startup import with skipped/hole counters |
@@ -43,14 +43,14 @@ $env:ZED_EW_GIS_OPEN='1'
 
 | Input | 2D | 3D |
 | --- | --- | --- |
-| Left drag (empty space) | Pan | Orbit (yaw/pitch) |
+| Left drag (empty space) | Pan | Orbit, carrying the terrain under the pointer (yaw/pitch) |
 | Middle drag | Eye height (drag down = zoom out) | Eye altitude (drag down = climb) |
 | Left click on a plot shape | Select + start dragging that shape | Select + start dragging that shape |
 | Left drag after a shape is grabbed | Move the shape | Move the shape |
 | `Delete` / `Backspace` | Delete the selected shape | Delete the selected shape |
 | `Ctrl+Z` | Undo the last edit (drag or delete) | Undo the last edit |
 | `Esc` | Clear the selection (press again to quit) | Clear the selection (again to quit) |
-| Wheel | Zoom (camera height), anchored at the pointer; one notch is ~8% and glides over ~12 frames | Zoom (orbit distance), anchored at the surface point under the pointer; same ~8% eased step |
+| Wheel | Zoom (camera height), anchored at the pointer; one notch is ~8% and glides over 0.12 s | Zoom (orbit altitude), anchored at the surface point under the pointer; one notch is 8.6% of the altitude and glides over 0.12 s, so the motion stops with the wheel |
 | `Tab` | Switch to 3D | Switch to 2D |
 
 Picking is CPU screen-space: layers are tried in the order **point > polyline >
@@ -101,10 +101,33 @@ left several pixels of drift. Pinching the last few degrees before the limb woul
 ask the aim to swing by degrees per zoom step — the globe visibly slides sideways
 — so a 3D anchor further than 70% of the visible radius from the disc centre is
 dropped and the zoom falls back to the plain axial one; a cursor above the limb
-has no surface point at all and takes the same fallback. Both modes ease the step
-over a dozen frames (`ZOOM_EASE_PER_FRAME = 0.18`, per frame rather than per
-second, so irregular early frame times cannot produce one large step) and keep
-re-solving the anchor on every eased frame.
+has no surface point at all and takes the same fallback. Both modes glide the step
+over `ZOOM_GLIDE_SECONDS = 0.12` instead of jumping: the eye interpolates
+*geometrically* (`start · (target/start)^progress`, eased out), so every frame is
+the same ratio and one notch feels identical at 20 Mm and at 20 m — a linear step
+in metres crawls at orbit range and overshoots near the ground. 3D scales the
+*altitude* (`distance − R`) for the same reason: the orbit distance contains the
+Earth radius, so a fixed ratio on the distance would always add ≈380 km per notch
+and one click close to the surface would jump to orbit. Per notch that is
+`GLOBE_WHEEL_E_FOLD = 0.09` of the altitude (≈8.6%, 1.5× the earlier 6% step) and
+`PLANE_WHEEL_E_FOLD = 0.08` of the 2D eye height. The glide is driven by a
+clock that every event restarts, so the picture stops within 0.12 s of the last
+notch instead of creeping for as long as the exponential tail decays. Tile
+requests are held while the glide is in flight (the visible LOD changes every
+frame, so a request would fetch an already-obsolete level) and resume as soon as
+it ends, with the pinned coarse levels covering the gap. The anchor is re-solved
+on every glided frame.
+
+Dragging in 3D is anchored the same way, but on the *grabbed* point: a left press
+records the ellipsoid intersection under the cursor (`Viewer.globe_grab`) and every
+pointer move re-solves yaw/pitch with `GlobeCamera::try_recenter_on` so that point
+lands exactly under the cursor (measured within 0.2 px for 100–400 px drags). A
+fixed degrees-per-pixel rate cannot do this: one pixel is `(distance − R)/(R · f)`
+radians, which is ~0.11°/px at the default 2.2 R altitude but ~0.01°/px close to
+the surface, so a constant rate reads as lagging or twitchy depending on the zoom.
+`orbit_degrees_per_pixel` is kept as the fallback when the pressed pixel misses the
+globe, sits past 70% of the visible radius, or the grabbed point rotates behind the
+horizon (the projection no longer exists, so the drag continues at the local rate).
 
 ### Scripted input (screenshots and regression)
 
@@ -156,9 +179,12 @@ changing the eye height; `--zoom-at X,Y` anchors `--zoom` at that pixel and logs
 the anchor before and after (the world point in 2D, the surface lon/lat plus its
 pixel in 3D; both identical when the anchor holds). `--wheel LINES` differs from
 `--zoom`: it feeds the eased interactive path (`--wheel-at X,Y` for the pixel),
-so the log shows the target when the event fires and
-`scripted wheel glide settled at eye …` once the glide stops, which is how the
-"smooth, not one big jump" behaviour is regression-tested.
+firing `n` single-notch events on consecutive frames so a burst behaves like a
+real fast scroll; one event contributes at most one notch even if the driver
+reports three lines, so a single detent can never jump three steps. The log shows
+each event and `scripted wheel glide settled at eye …` once the glide stops; the
+glide always ends within `ZOOM_GLIDE_SECONDS` of the last event, which is how the
+"stops when I stop scrolling" behaviour is regression-tested.
 `--select-plot N` / `--move-plot DX,DY` /
 `--delete-plot` / `--undo-plot` are the deterministic document-level equivalents;
 `N` is the flattened shape index (points 0..199, then polyline 200, polygon 201,
@@ -450,10 +476,11 @@ records straight into its swapchain texture without a readback.
 | `target/ew-acceptance/2d-pan-past-seam.png` | scripted −1800 px drag from 175°E: the map keeps sliding past the seam (centre −131.4°) |
 | `target/ew-acceptance/2d-zoom-anchor.png` | `--zoom 6 --zoom-at 1180,260`: the point under the pointer is identical before and after |
 | `target/ew-acceptance/3d-zoom-anchor.png` | `--mode 3d --zoom 6 --zoom-at 900,430`: the surface point picked under the pointer projects back onto (900,430) after a six-stop zoom |
-| `target/ew-acceptance/3d-wheel-eased.png` | `--mode 3d --wheel 6`: six notches land at eye 6 251 256 m through the eased path (one 8% step glided per event) |
-| `target/ew-acceptance/2d-wheel-eased.png` | `--mode 2d --wheel 6 --wheel-at 1174,325`: the eased 2D zoom keeps the pixel on the same coastline (RGB 91,110,62 → 95,111,63) |
+| `target/ew-acceptance/3d-wheel-eased.png` | `--mode 3d --wheel 6`: six notches land at eye 8 177 066 m through the glided path (8.6% of the altitude each, finishing in 0.12 s after the last one) |
+| `target/ew-acceptance/3d-wheel-anchor.png` | `--mode 3d --wheel 4 --wheel-at 1030,300`: the surface point under the pointer stays under it for the whole glide |
+| `target/ew-acceptance/2d-wheel-eased.png` | `--mode 2d --wheel 6 --wheel-at 1174,325`: six notches land at 5 569 051 m and the anchor is re-solved every glided frame — logged `(15362599, 4009458) m -> (15362599, 4009458) m` |
 | `target/ew-acceptance/3d-daylight.png` | `--mode 3d`: the globe is evenly lit — no sun terminator, no night side |
-| `target/ew-acceptance/3d-drag.png` | `--click-at 1120,650 --drag-by -400,0`: a 400 px drag turns the globe 20° (0.05°/px), so a flick no longer looks like a teleport |
+| `target/ew-acceptance/3d-drag.png` | `--click-at 700,300 --drag-by 400,0 --no-demo`: the anchored point lands at (1099.9, 300.0) for a cursor at (1100, 300), i.e. the ground tracks the pointer exactly |
 | `target/ew-acceptance/2d-plot-seam.png` | GeoJSON line + area crossing 180° drawn compactly, Hawaii in the eastern copy |
 | `target/ew-acceptance/3d-height-out.png` / `3d-height-in.png` | scripted middle-button drag: globe seen from the max altitude and from ~4,000 km |
 | `target/ew-acceptance/2d-height-out.png` | middle-button drag in 2D (eye height 9.0 → 23.0 Mm) |
