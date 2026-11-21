@@ -1,8 +1,13 @@
-//! Fixed 512x512 RGBA8 texture array with 64 layers.
+//! Fixed 512x512 RGBA8 texture array with 128 layers.
 //!
 //! Layer 0 is reserved for the equirectangular world base map (shared by the
-//! globe and by the 2D plane's parent/root fallback). Layers 1..64 are an LRU
-//! tile heap. Uploading is rate-limited by `TileSystem`, not by this type.
+//! globe and by the 2D plane's parent/root fallback). Layers 1..128 are an LRU
+//! tile heap. The heap has to hold every visible tile *and* the ancestors it
+//! falls back to while new tiles stream in: at 512x512x4 bytes a 64-layer array
+//! (63 MiB) evicted tiles during a zoom step, so the plane kept losing parents
+//! and flipping cells back to the world base. 128 layers cost 128 MiB on the
+//! device and keep a whole transition resident. Uploading is rate-limited by
+//! `TileSystem`, not by this type.
 
 use lru::LruCache;
 use std::num::NonZeroUsize;
@@ -11,9 +16,18 @@ use crate::gpu::GpuContext;
 use crate::math::geo::TileId;
 
 pub const TILE_SIZE: u32 = 512;
-pub const LAYER_COUNT: u32 = 64;
+pub const LAYER_COUNT: u32 = 128;
 pub const WORLD_LAYER: u32 = 0;
 const TILE_LAYERS: usize = (LAYER_COUNT - 1) as usize;
+
+/// Coarse levels are never evicted.
+///
+/// They are the ancestor chain every deeper tile falls back to, and they are
+/// only 21 tiles (z0..=2). When the LRU evicted them during a deep zoom, a
+/// subsequent zoom-out had no ancestor to draw and filled the screen with the
+/// procedural world base until the coarse tiles were fetched again — which read
+/// as "the old basemap is back".
+pub const PROTECTED_MAX_Z: u32 = 2;
 
 pub struct TileArray {
     pub texture: wgpu::Texture,
@@ -115,6 +129,20 @@ impl TileArray {
         self.resident.get(&id).copied()
     }
 
+    /// Least recently used resident tile that may be evicted.
+    ///
+    /// `LruCache::iter` yields most-recently-used first, so the last tile that
+    /// passes the protection filter is the coldest evictable one.
+    fn coldest_evictable(&self) -> Option<(TileId, u8)> {
+        let mut candidate = None;
+        for (id, layer) in self.resident.iter() {
+            if id.z > PROTECTED_MAX_Z {
+                candidate = Some((*id, *layer));
+            }
+        }
+        candidate
+    }
+
     pub fn contains(&self, id: TileId) -> bool {
         self.resident.peek(&id).is_some()
     }
@@ -135,9 +163,18 @@ impl TileArray {
             layer
         } else {
             let layer = if self.resident.len() >= TILE_LAYERS {
-                let (_evicted, layer) = self.resident.pop_lru().expect("LRU is non-empty");
-                self.evictions += 1;
-                layer
+                match self.coldest_evictable() {
+                    Some((evicted, layer)) => {
+                        self.resident.pop(&evicted);
+                        self.evictions += 1;
+                        layer
+                    }
+                    None => {
+                        let (_evicted, layer) = self.resident.pop_lru().expect("LRU is non-empty");
+                        self.evictions += 1;
+                        layer
+                    }
+                }
             } else {
                 let layer = self.next_free_layer;
                 self.next_free_layer = self.next_free_layer.saturating_add(1);

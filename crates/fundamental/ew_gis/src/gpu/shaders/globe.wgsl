@@ -43,18 +43,13 @@ fn vs_main(in: VsIn) -> VsOut {
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let albedo = textureSampleLevel(tiles, tile_sampler, in.uv, i32(in.layer), 0.0).rgb;
     let normal = normalize(in.normal);
-    let light_dir = normalize(vec3<f32>(-0.35, 0.62, 0.70));
     let view_dir = normalize(camera.eye.xyz - in.world_position);
 
-    let diffuse = max(dot(normal, light_dir), 0.0);
+    // Even lighting: a situation display has to read the same on every meridian,
+    // so there is no sun direction, terminator or night side. Only a faint rim
+    // keeps the silhouette readable against the star field.
     let rim = pow(1.0 - clamp(dot(normal, view_dir), 0.0, 1.0), 3.0);
-    let day = 0.13 + 0.92 * diffuse;
-    var color = albedo * day;
-    color += vec3<f32>(0.08, 0.20, 0.36) * rim;
-
-    // A little warm sun scattering on the terminator.
-    let terminator = smoothstep(0.0, 0.22, diffuse) * (1.0 - smoothstep(0.22, 0.55, diffuse));
-    color += vec3<f32>(0.12, 0.055, 0.018) * terminator;
+    let color = albedo + vec3<f32>(0.05, 0.12, 0.22) * rim;
 
     return vec4<f32>(color, 1.0);
 }

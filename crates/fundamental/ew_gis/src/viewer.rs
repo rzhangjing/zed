@@ -68,6 +68,8 @@ pub struct ViewerOptions {
     /// first by `ProviderConfig::from_env`.
     pub imagery: ImageryOptions,
     pub tile_source: Option<TileSource>,
+    /// HTTP proxy override (`--proxy`); `None` keeps the detected one.
+    pub proxy: Option<String>,
     /// Shapefiles imported at startup.
     pub shapefiles: Vec<PathBuf>,
     /// GeoJSON files imported at startup.
@@ -94,6 +96,7 @@ impl Default for ViewerOptions {
             demo: true,
             imagery: ImageryOptions::default(),
             tile_source: None,
+            proxy: None,
             shapefiles: Vec::new(),
             geojson: Vec::new(),
             mvt_url: None,
@@ -161,8 +164,37 @@ pub struct Viewer {
     drag_button: Option<PointerButton>,
     /// World copies of the plot geometry drawn this frame (1..=PLOT_COPY_SLOTS).
     plot_copies: usize,
+    /// Wheel zoom in flight: the target eye distance plus the world anchor that
+    /// must stay under the cursor while the eye eases toward it.
+    zoom_ease: Option<ZoomEase>,
     started: Instant,
     frames: u64,
+}
+
+/// Fraction of the remaining wheel-zoom distance covered per frame. 0.18 puts
+/// ~90% of a notch behind the camera in a dozen frames at any refresh rate,
+/// which reads as a single smooth push instead of a jump.
+const ZOOM_EASE_PER_FRAME: f64 = 0.18;
+
+/// Exponential approach used by the wheel ease: `current` covers
+/// [`ZOOM_EASE_PER_FRAME`] of the remaining distance. Kept free-standing so the
+/// smoothing can be tested without a GPU.
+fn ease_towards(current: f64, target: f64) -> f64 {
+    if !current.is_finite() || !target.is_finite() {
+        return current;
+    }
+    current + (target - current) * ZOOM_EASE_PER_FRAME
+}
+
+/// One wheel zoom in flight. The anchor is captured when the wheel event arrives
+/// and re-applied every frame, so the geography under the pointer stays put for
+/// the whole glide instead of only at the end.
+struct ZoomEase {
+    cursor: [f32; 2],
+    plane_anchor: Option<[f64; 2]>,
+    globe_anchor: Option<[f64; 3]>,
+    plane_height: Option<f64>,
+    globe_distance: Option<f64>,
 }
 
 impl Viewer {
@@ -189,6 +221,7 @@ impl Viewer {
         // CLI imagery options apply on top of the environment, then an explicit
         // `--online/--offline/--procedural` chooses the network policy.
         options.imagery.apply(&mut provider_config);
+        provider_config = provider_config.with_proxy(options.proxy.clone());
         if let Some(source) = options.tile_source {
             provider_config = provider_config.with_source(source);
         }
@@ -257,6 +290,7 @@ impl Viewer {
             cursor: None,
             drag_button: None,
             plot_copies: 1,
+            zoom_ease: None,
             started: Instant::now(),
             frames: 0,
         };
@@ -423,6 +457,8 @@ impl Viewer {
                 id.raw()
             );
         }
+        // An eased zoom belongs to the old camera, which is about to be replaced.
+        self.zoom_ease = None;
         match mode {
             SceneMode::Globe => {
                 self.globe_camera = GlobeCamera::from_plane(&self.plane_camera);
@@ -488,6 +524,10 @@ impl Viewer {
         {
             let dx = (x - previous[0]) as f64;
             let dy = (y - previous[1]) as f64;
+            // A drag takes over from a wheel glide: the user is now steering the
+            // camera directly, so the pending target is dropped instead of
+            // fighting the drag.
+            self.zoom_ease = None;
             match button {
                 PointerButton::Left => match self.mode {
                     SceneMode::Plane => {
@@ -501,6 +541,11 @@ impl Viewer {
                     }
                     SceneMode::Globe => {
                         self.globe_camera.orbit_pixels(dx, dy);
+                        log::debug!(
+                            "orbit dx={dx:.1} dy={dy:.1} -> yaw {:.2} pitch {:.2}",
+                            self.globe_camera.yaw_deg,
+                            self.globe_camera.pitch_deg
+                        );
                     }
                 },
                 PointerButton::Middle => match self.mode {
@@ -566,31 +611,133 @@ impl Viewer {
         self.drag_button = None;
     }
 
-    /// Wheel scroll, in lines; positive zooms in. The 2D zoom is anchored at
-    /// `cursor` so the point under the pointer stays put; the globe keeps its
-    /// screen-centred zoom.
+    /// Wheel scroll, in lines; positive zooms in. The zoom is anchored at
+    /// `cursor` and eased over [`ZOOM_EASE_SECONDS`] instead of applied in one
+    /// step, so a notched wheel glides rather than jumping; consecutive events
+    /// accumulate into a farther target without restarting the glide.
     pub fn wheel_at(&mut self, lines: f32, cursor: [f32; 2]) {
+        let screen = [self.gpu.width as f64, self.gpu.height as f64];
+        let cursor64 = [cursor[0] as f64, cursor[1] as f64];
+        let aspect = self.gpu.aspect();
         match self.mode {
             SceneMode::Plane => {
-                let screen = [self.gpu.width as f64, self.gpu.height as f64];
-                self.plane_camera.zoom_wheel_at(
-                    lines,
-                    [cursor[0] as f64, cursor[1] as f64],
-                    screen,
-                    self.gpu.aspect(),
-                );
+                let anchor = self.plane_camera.world_point_at(cursor64, screen);
+                let base = self
+                    .zoom_ease
+                    .as_ref()
+                    .and_then(|ease| ease.plane_height)
+                    .unwrap_or(self.plane_camera.height);
+                let mut probe = self.plane_camera.clone();
+                probe.height = base;
+                probe.zoom_wheel(lines);
+                probe.clamp_height(aspect);
+                self.zoom_ease = Some(ZoomEase {
+                    cursor,
+                    plane_anchor: Some(anchor),
+                    globe_anchor: None,
+                    plane_height: Some(probe.height),
+                    globe_distance: None,
+                });
             }
             SceneMode::Globe => {
-                let screen = [self.gpu.width as f64, self.gpu.height as f64];
-                self.globe_camera.zoom_wheel_at(
-                    lines,
-                    [cursor[0] as f64, cursor[1] as f64],
-                    screen,
-                    self.gpu.aspect(),
-                    self.globe.ellipsoid(),
+                let anchor = self
+                    .globe_camera
+                    .surface_point_at(cursor64, screen, aspect, self.globe.ellipsoid())
+                    .filter(|point| {
+                        !self
+                            .globe_camera
+                            .anchor_is_near_limb(*point, self.globe.ellipsoid())
+                    });
+                let base = self
+                    .zoom_ease
+                    .as_ref()
+                    .and_then(|ease| ease.globe_distance)
+                    .unwrap_or(self.globe_camera.distance);
+                let mut probe = self.globe_camera.clone();
+                probe.distance = base;
+                probe.zoom_wheel(lines);
+                log::debug!(
+                    "wheel {lines:+.1} at ({cursor64:.0?}), screen {screen:.0?}, anchor {}",
+                    anchor.map_or_else(
+                        || "none".to_string(),
+                        |point| format!(
+                            "{:.4}E {:.4}N",
+                            self.globe.ellipsoid().to_geodetic(point).0,
+                            self.globe.ellipsoid().to_geodetic(point).1
+                        )
+                    )
                 );
+                self.zoom_ease = Some(ZoomEase {
+                    cursor,
+                    plane_anchor: None,
+                    globe_anchor: anchor,
+                    plane_height: None,
+                    globe_distance: Some(probe.distance),
+                });
             }
         }
+    }
+
+    /// Advance the wheel-zoom glide by one frame and clear it once settled.
+    ///
+    /// The step is per frame rather than per second: a frame-time based ease
+    /// jumps by a different amount when the first frames after a wheel event are
+    /// short (warm-up, vsync gaps), which is exactly what reads as a stutter.
+    fn advance_zoom_ease(&mut self) {
+        let Some(ease) = self.zoom_ease.take() else {
+            return;
+        };
+        let screen = [self.gpu.width as f64, self.gpu.height as f64];
+        let cursor = [ease.cursor[0] as f64, ease.cursor[1] as f64];
+        let aspect = self.gpu.aspect();
+        let mut settled = true;
+        match self.mode {
+            SceneMode::Plane => {
+                if let (Some(target), Some(anchor)) = (ease.plane_height, ease.plane_anchor) {
+                    let next = ease_towards(self.plane_camera.height, target);
+                    settled = (target - next).abs() <= target.abs() * 1.0e-3;
+                    self.plane_camera.height = if settled { target } else { next };
+                    self.plane_camera.clamp_height(aspect);
+                    self.plane_camera.recenter_on(anchor, cursor, screen);
+                }
+            }
+            SceneMode::Globe => {
+                if let Some(target) = ease.globe_distance {
+                    let before = (
+                        self.globe_camera.distance,
+                        self.globe_camera.yaw_deg,
+                        self.globe_camera.pitch_deg,
+                    );
+                    let next = ease_towards(self.globe_camera.distance, target);
+                    settled = (target - next).abs() <= target.abs() * 1.0e-3;
+                    self.globe_camera.distance = if settled { target } else { next };
+                    if let Some(anchor) = ease.globe_anchor {
+                        self.globe_camera.recenter_on(
+                            anchor,
+                            cursor,
+                            screen,
+                            aspect,
+                            self.globe.ellipsoid(),
+                        );
+                    }
+                    log::debug!(
+                        "zoom ease: distance {:.0} -> {:.0}, yaw {:+.3} pitch {:+.3}",
+                        before.0,
+                        self.globe_camera.distance,
+                        self.globe_camera.yaw_deg - before.1,
+                        self.globe_camera.pitch_deg - before.2
+                    );
+                }
+            }
+        }
+        if !settled {
+            self.zoom_ease = Some(ease);
+        }
+    }
+
+    /// Whether a wheel zoom is still gliding (used by tests and diagnostics).
+    pub fn zoom_is_easing(&self) -> bool {
+        self.zoom_ease.is_some()
     }
 
     /// Wheel scroll without a pointer position: zooms about the viewport centre.
@@ -641,6 +788,7 @@ impl Viewer {
     /// Both render paths call this once per frame.
     pub fn update(&mut self, time: f32) {
         self.frames += 1;
+        self.advance_zoom_ease();
         let gpu = &self.gpu;
         self.tiles.upload_ready(gpu);
         let screen = [gpu.width as f32, gpu.height as f32];
@@ -1102,6 +1250,24 @@ fn sync_mvt_plot(mvt: &MvtLayer, base: &DemoShapes, plot: &mut PlotScene) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_ease_approaches_without_overshooting() {
+        let mut current = 9_000_000.0;
+        let target = 4_000_000.0;
+        let mut previous = current;
+        for _ in 0..40 {
+            current = ease_towards(current, target);
+            assert!(current <= previous, "the ease must not bounce back up");
+            assert!(current >= target, "the ease must not overshoot the target");
+            previous = current;
+        }
+        assert!(
+            (current - target).abs() < target * 1.0e-2,
+            "a dozen frames should be within 1%: {current}"
+        );
+        assert!((ease_towards(target, target) - target).abs() < 1.0e-6);
+    }
 
     /// The headless viewer builds a real GPU scene and returns a frame of the
     /// requested size with pixels in it.

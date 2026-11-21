@@ -3,7 +3,8 @@
 //! [`ImageryKind`] is the imagery scheme; [`TileSource`] is the network policy
 //! that decides the fallback chain:
 //!
-//! - `Online`: imagery URL → local directory → procedural.
+//! - `Online` (default): OpenStreetMap raster tiles → local directory →
+//!   procedural.
 //! - `Offline` / `Auto`: local directory → procedural (never blocks on a
 //!   network; `Auto` keeps the stage-1 meaning "local if present").
 //! - `Procedural`: always the procedural generator.
@@ -23,8 +24,12 @@
 //! | `Single` | no per-tile URL; the startup image is cropped to the tile bbox |
 //!
 //! The WMS bbox uses `x_min = x/2^z·2πR - πR` and `y_max = πR - y/2^z·2πR`,
-//! with `CRS` for WMS 1.3.0 and `SRS` for 1.1.1. Online tiles are opt-in so an
-//! acceptance run never blocks on a proxy or certificate failure.
+//! with `CRS` for WMS 1.3.0 and `SRS` for 1.1.1. Online tiles are the default,
+//! so a machine without a route to `tile.openstreetmap.org` degrades to the
+//! local directory or the procedural map instead of failing to start; pass
+//! `--offline` (or `--procedural`) to skip the network entirely. `ureq` does
+//! not read proxy settings by itself, so `--proxy`/`EW_GIS_PROXY`, the usual
+//! proxy environment variables, and the Windows per-user proxy are all honoured.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -39,7 +44,16 @@ use crate::tiles::procedural;
 
 const USER_AGENT: &str = "ew_gis/0.1 (EW GIS imagery provider; offline fallback)";
 
-pub const DEFAULT_XYZ_URL: &str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+/// Default base map: OpenStreetMap raster tiles.
+///
+/// The canonical `tile.openstreetmap.org` endpoint blocks application traffic
+/// (it answers with a 403 "not following the tile usage policy" page from
+/// shared or datacenter addresses, and it asks apps to run against their own
+/// tiles), so the default demo points at the German OSM community server, which
+/// returns the same cartography and is usable with a modest tile rate. Point
+/// `--tile-url` at your own tile server (or a licensed provider) for any
+/// deployment beyond a demo; see `README.md` "Imagery providers".
+pub const DEFAULT_XYZ_URL: &str = "https://tile.openstreetmap.de/{z}/{x}/{y}.png";
 pub const DEFAULT_TMS_URL: &str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
 pub const DEFAULT_ARCGIS_URL: &str =
     "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer";
@@ -343,6 +357,94 @@ fn pick(value: &Option<String>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Normalise a proxy setting into something `ureq::Proxy::new` accepts.
+///
+/// Accepts a bare `host:port`, an `http://…` URL, and the Windows per-scheme
+/// form (`http=127.0.0.1:7893;https=127.0.0.1:7893`), where the `https` entry
+/// is preferred because tile URLs are HTTPS.
+fn normalize_proxy(value: &str) -> Option<String> {
+    let value = value.trim().trim_matches('"');
+    if value.is_empty() {
+        return None;
+    }
+    if value.contains('=') {
+        let mut http = None;
+        let mut https = None;
+        for part in value.split(';') {
+            let Some((scheme, address)) = part.split_once('=') else {
+                continue;
+            };
+            match scheme.trim().to_ascii_lowercase().as_str() {
+                "https" => https = Some(address.trim().to_string()),
+                "http" => http = Some(address.trim().to_string()),
+                _ => {}
+            }
+        }
+        return normalize_proxy(&https.or(http)?);
+    }
+    if value.contains("://") {
+        return Some(value.trim_end_matches('/').to_string());
+    }
+    Some(format!("http://{value}"))
+}
+
+/// Proxy for tile fetches: `HTTPS_PROXY`-style variables first, then the
+/// Windows per-user setting. `ureq` reads neither on its own, and without this
+/// the online base map silently degrades to the procedural fallback on a
+/// machine that only reaches the internet through a proxy.
+fn detect_proxy() -> Option<String> {
+    for name in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(value) = std::env::var(name) {
+            if let Some(proxy) = normalize_proxy(&value) {
+                return Some(proxy);
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(proxy) = windows_proxy() {
+        return Some(proxy);
+    }
+    None
+}
+
+/// Windows per-user proxy from
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`.
+#[cfg(windows)]
+fn windows_proxy() -> Option<String> {
+    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    let enabled = reg_query(KEY, "ProxyEnable")?;
+    let enabled = enabled.trim();
+    if enabled != "0x1" && enabled != "1" {
+        return None;
+    }
+    let server = reg_query(KEY, "ProxyServer")?;
+    normalize_proxy(&server)
+}
+
+#[cfg(windows)]
+fn reg_query(key: &str, name: &str) -> Option<String> {
+    let output = std::process::Command::new("reg")
+        .args(["query", key, "/v", name])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text
+        .lines()
+        .find(|line| line.trim_start().starts_with(name))?;
+    // `    ProxyServer    REG_SZ    127.0.0.1:7893`
+    line.split_whitespace().last().map(str::to_string)
+}
+
 #[derive(Clone, Debug)]
 pub struct ProviderConfig {
     pub source: TileSource,
@@ -350,17 +452,24 @@ pub struct ProviderConfig {
     pub tile_dir: PathBuf,
     pub template: String,
     pub timeout: Duration,
+    /// HTTP proxy for tile fetches, resolved from `--proxy`, `EW_GIS_PROXY`,
+    /// the usual proxy environment variables, or the Windows per-user proxy.
+    pub proxy: Option<String>,
 }
 
 impl Default for ProviderConfig {
     fn default() -> Self {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         Self {
-            source: TileSource::Auto,
+            // OpenStreetMap raster tiles are the default base map: a situation
+            // display with no imagery reads as a debug view, and every other
+            // source (local dir, procedural) has to be asked for explicitly.
+            source: TileSource::Online,
             imagery: ImageryKind::default_for(ImageryTag::Xyz),
             tile_dir: manifest.join("assets/tiles"),
             template: "{z}/{x}/{y}.png".to_string(),
             timeout: Duration::from_secs(7),
+            proxy: None,
         }
     }
 }
@@ -389,12 +498,24 @@ impl ProviderConfig {
                 config.timeout = Duration::from_millis(ms.clamp(250, 60_000));
             }
         }
+        config.proxy = std::env::var("EW_GIS_PROXY")
+            .ok()
+            .as_deref()
+            .and_then(normalize_proxy)
+            .or_else(detect_proxy);
         ImageryOptions::from_env().apply(&mut config);
         config
     }
 
     pub fn with_source(mut self, source: TileSource) -> Self {
         self.source = source;
+        self
+    }
+
+    pub fn with_proxy(mut self, proxy: Option<String>) -> Self {
+        if let Some(proxy) = proxy.as_deref().and_then(normalize_proxy) {
+            self.proxy = Some(proxy);
+        }
         self
     }
 
@@ -580,12 +701,23 @@ pub struct Provider {
 
 impl Provider {
     pub fn new(config: ProviderConfig) -> Self {
-        let agent = ureq::AgentBuilder::new()
+        let mut builder = ureq::AgentBuilder::new()
             .timeout_connect(config.timeout)
             .timeout_read(config.timeout)
             .timeout_write(config.timeout)
-            .user_agent(USER_AGENT)
-            .build();
+            .user_agent(USER_AGENT);
+        if let Some(proxy) = config.proxy.as_deref() {
+            match ureq::Proxy::new(proxy) {
+                Ok(parsed) => {
+                    log::info!("imagery proxy {proxy}");
+                    builder = builder.proxy(parsed);
+                }
+                Err(error) => {
+                    log::warn!("ignoring imagery proxy {proxy:?}: {error}");
+                }
+            }
+        }
+        let agent = builder.build();
         let single = match &config.imagery {
             ImageryKind::Single { path_or_url } if !path_or_url.trim().is_empty() => {
                 match load_single_source(path_or_url, &agent) {
@@ -651,6 +783,40 @@ impl Provider {
                     .single_tile(id)
                     .unwrap_or_else(|| self.local_then_procedural(id)),
             },
+        }
+    }
+
+    /// Whether a tile request can reach the network, and therefore has to be
+    /// rate limited and retried rather than generated locally.
+    pub fn uses_network(&self) -> bool {
+        matches!(self.config.source, TileSource::Online)
+    }
+
+    /// Production entry point for the tile workers: unlike [`Provider::load`],
+    /// a failed online fetch returns `None` instead of a procedural tile.
+    ///
+    /// Substituting the generator for a transient 403/429/timeout would upload
+    /// that replacement as the cell's permanent texture, so the cell could never
+    /// recover and a zoomed-in view would stay a patchwork of OSM and the old
+    /// procedural basemap. Returning `None` lets the scene keep drawing the
+    /// parent tile (or the layer-0 world map) while the system retries later.
+    /// The offline kinds keep the procedural fallback: there is nothing to wait
+    /// for when no network is involved.
+    pub fn load_optional(&self, id: TileId) -> Option<TileImage> {
+        match self.config.source {
+            TileSource::Procedural => Some(self.procedural(id)),
+            TileSource::Offline | TileSource::Auto => Some(
+                self.single_tile(id)
+                    .or_else(|| self.local_tile(id))
+                    .unwrap_or_else(|| self.procedural(id)),
+            ),
+            TileSource::Online => self
+                .config
+                .imagery
+                .url_for(id)
+                .and_then(|url| self.fetch_url(&url, id))
+                .or_else(|| self.single_tile(id))
+                .or_else(|| self.local_tile(id)),
         }
     }
 
@@ -728,24 +894,34 @@ impl Provider {
     }
 
     fn local_then_procedural(&self, id: TileId) -> TileImage {
+        match self.local_tile(id) {
+            Some(image) => image,
+            None => self.procedural(id),
+        }
+    }
+
+    /// A tile read from the local tile tree, if one exists and decodes.
+    fn local_tile(&self, id: TileId) -> Option<TileImage> {
         let path = self.config.local_path(id);
-        if path.is_file() {
-            match std::fs::read(&path) {
-                Ok(bytes) => match decode_resize(&bytes) {
-                    Ok(rgba) => {
-                        return TileImage {
-                            rgba,
-                            origin: TileOrigin::Local,
-                        };
-                    }
-                    Err(error) => {
-                        log::warn!("local tile {} decode failed: {error}", path.display())
-                    }
-                },
-                Err(error) => log::warn!("local tile {} read failed: {error}", path.display()),
+        if !path.is_file() {
+            return None;
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => match decode_resize(&bytes) {
+                Ok(rgba) => Some(TileImage {
+                    rgba,
+                    origin: TileOrigin::Local,
+                }),
+                Err(error) => {
+                    log::warn!("local tile {} decode failed: {error}", path.display());
+                    None
+                }
+            },
+            Err(error) => {
+                log::warn!("local tile {} read failed: {error}", path.display());
+                None
             }
         }
-        self.procedural(id)
     }
 
     fn procedural(&self, id: TileId) -> TileImage {
@@ -790,6 +966,19 @@ fn fetch_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
     let status = response.status();
     if !(200..300).contains(&status) {
         return Err(format!("HTTP {status}"));
+    }
+    // A blocked or misrouted request can answer 200 with an HTML error page;
+    // decoding that would paint a grey "403" tile into the atlas, so only
+    // actual images are accepted.
+    let content_type = response
+        .header("content-type")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !content_type.starts_with("image/") {
+        return Err(format!(
+            "unexpected content type {:?} (blocked or not an image)",
+            response.header("content-type").unwrap_or("")
+        ));
     }
     let mut bytes = Vec::with_capacity(256 * 1024);
     response
@@ -1057,7 +1246,7 @@ mod tests {
                 url_template: "https://local.test/{z}/{x}/{y}.jpg".to_string()
             }
         );
-        assert_eq!(config.label(), "xyz (auto(local→procedural))");
+        assert_eq!(config.label(), "xyz (online(imagery→local→procedural))");
     }
 
     fn temp_image(name: &str) -> PathBuf {
@@ -1095,6 +1284,30 @@ mod tests {
         let coarse = provider.load(TileId::new(1, 0, 0));
         assert_eq!(coarse.origin, TileOrigin::Local);
         assert_eq!(coarse.rgba.len(), (TILE_SIZE * TILE_SIZE * 4) as usize);
+    }
+
+    #[test]
+    fn normalize_proxy_accepts_common_forms() {
+        assert_eq!(
+            normalize_proxy(" 127.0.0.1:7893 "),
+            Some("http://127.0.0.1:7893".to_string())
+        );
+        assert_eq!(
+            normalize_proxy("http://proxy.local:8080/"),
+            Some("http://proxy.local:8080".to_string())
+        );
+        assert_eq!(
+            normalize_proxy("http=10.0.0.1:3128;https=10.0.0.2:3129"),
+            Some("http://10.0.0.2:3129".to_string())
+        );
+        assert_eq!(normalize_proxy("   "), None);
+        assert_eq!(normalize_proxy("\"\""), None);
+    }
+
+    #[test]
+    fn default_base_map_is_an_osm_endpoint() {
+        assert!(DEFAULT_XYZ_URL.contains("openstreetmap"));
+        assert_eq!(ProviderConfig::default().source, TileSource::Online);
     }
 
     #[test]

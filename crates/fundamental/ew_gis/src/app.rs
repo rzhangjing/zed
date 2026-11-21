@@ -39,6 +39,9 @@ pub struct Config {
     /// Imagery provider overrides from the command line. Environment values are
     /// applied first by `ProviderConfig::from_env`; these win over them.
     pub imagery: ImageryOptions,
+    /// HTTP proxy for tile fetches (`--proxy`); `None` keeps whatever
+    /// `ProviderConfig::from_env` detected.
+    pub proxy: Option<String>,
     /// Shapefiles imported at startup (`--shape`, repeatable).
     pub shapefiles: Vec<PathBuf>,
     /// GeoJSON files imported at startup (`--geojson`, repeatable).
@@ -73,6 +76,11 @@ pub struct Config {
     pub zoom: i32,
     /// Pixel the scripted wheel zoom is anchored at (`--zoom-at X,Y`).
     pub zoom_at: Option<[f64; 2]>,
+    /// Scripted wheel notch count driven through the eased interactive path
+    /// (`--wheel LINES`); unlike `zoom` it glides over several frames.
+    pub wheel: Option<f32>,
+    /// Pixel the scripted wheel is anchored at (`--wheel-at X,Y`).
+    pub wheel_at: Option<[f64; 2]>,
     /// Scripted initial camera centre, in degrees (lon, lat).
     pub center: Option<[f64; 2]>,
     /// MVT vector tile URL template (`--mvt-url` / `EW_GIS_MVT_URL`).
@@ -93,6 +101,7 @@ impl Default for Config {
             screenshot: None,
             tile_source: None,
             imagery: ImageryOptions::default(),
+            proxy: None,
             shapefiles: Vec::new(),
             geojson: Vec::new(),
             no_demo: false,
@@ -111,6 +120,8 @@ impl Default for Config {
             plot_at: 2,
             zoom: 0,
             zoom_at: None,
+            wheel: None,
+            wheel_at: None,
             center: None,
             mvt_url: None,
             mvt_dir: None,
@@ -134,6 +145,7 @@ impl Config {
             || self.delete_plot
             || self.undo_plot
             || self.pick_probe.is_some()
+            || self.wheel.is_some()
     }
 
     pub fn from_args_and_env() -> Self {
@@ -209,6 +221,15 @@ impl Config {
                 }
                 value if value.starts_with("--source=") => {
                     config.tile_source = TileSource::parse(&value[9..]);
+                }
+                "--proxy" => {
+                    if let Some(value) = next() {
+                        config.proxy = Some(value.to_string());
+                        index += 1;
+                    }
+                }
+                value if value.starts_with("--proxy=") => {
+                    config.proxy = Some(value[8..].to_string());
                 }
                 "--toggle-at" => {
                     if let Some(value) = next().and_then(|value| value.parse().ok()) {
@@ -325,6 +346,26 @@ impl Config {
                 }
                 value if value.starts_with("--zoom-at=") => {
                     config.zoom_at = parse_point(&value[10..]);
+                }
+                "--wheel" => {
+                    if let Some(value) = next().and_then(|value| value.parse().ok()) {
+                        config.wheel = Some(value);
+                        index += 1;
+                    }
+                }
+                value if value.starts_with("--wheel=") => {
+                    if let Ok(lines) = value[8..].parse() {
+                        config.wheel = Some(lines);
+                    }
+                }
+                "--wheel-at" => {
+                    if let Some(value) = next().and_then(parse_point) {
+                        config.wheel_at = Some(value);
+                        index += 1;
+                    }
+                }
+                value if value.starts_with("--wheel-at=") => {
+                    config.wheel_at = parse_point(&value[11..]);
                 }
                 "--center" => {
                     if let Some(value) = next().and_then(parse_point) {
@@ -639,10 +680,12 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                --size WxH            window size (default 1600x900)\n\
                --width W --height H  window size\n\
                --screenshot PATH     render one offscreen PNG after warmup\n\
-               --online              online imagery (fallback: local, procedural)\n\
+               --online              online imagery, the default (OSM XYZ; fallback: local, procedural)\n\
                --offline             local tiles (fallback: procedural)\n\
                --procedural          force procedural tiles\n\
                --source NAME         auto|online|offline|procedural\n\
+               --proxy URL           HTTP proxy for tile fetches (default: EW_GIS_PROXY,\n\
+                                     HTTPS_PROXY, or the Windows per-user proxy)\n\
                --imagery KIND        xyz|tms|wms|arcgis|single|local (default xyz)\n\
                --tile-url TEMPLATE   XYZ template, {{z}}{{x}}{{y}}{{s}}\n\
                --tms-url TEMPLATE    TMS template, y is flipped automatically\n\
@@ -680,6 +723,9 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                --zoom-at X,Y         anchor the scripted zoom at this pixel (2D keeps the\n\
                                      geographic point under the pointer in place)\n\
                --center LON,LAT      scripted initial camera centre, degrees (e.g. 180,0 for the seam)\n\
+               --wheel LINES         scripted wheel notches through the eased interactive path\n\
+                                     (one notch is ~8%, glided over a few frames)\n\
+               --wheel-at X,Y        anchor the scripted wheel at this pixel\n\
              \n\
              Environment:\n\
                EW_GIS_SCREENSHOT     screenshot path (same as --screenshot)\n\
@@ -785,6 +831,8 @@ struct App {
     /// Press position of the scripted middle-button height drag, once it has
     /// fired.
     height_press: Option<[f64; 2]>,
+    /// Is a scripted wheel glide still moving the camera?
+    wheel_easing: bool,
     frame_index: u64,
     frame_stats: FrameStats,
     last_frame: Instant,
@@ -807,6 +855,7 @@ impl App {
             modifiers: ModifiersState::empty(),
             script_press: None,
             height_press: None,
+            wheel_easing: false,
             frame_index: 0,
             frame_stats: FrameStats::new(),
             last_frame: now,
@@ -842,6 +891,7 @@ impl App {
                 demo: !self.config.no_demo,
                 imagery: self.config.imagery.clone(),
                 tile_source: self.config.tile_source,
+                proxy: self.config.proxy.clone(),
                 shapefiles: self.config.shapefiles.clone(),
                 geojson: self.config.geojson.clone(),
                 mvt_url: self.config.mvt_url.clone(),
@@ -1018,6 +1068,24 @@ impl App {
                     self.height_press = None;
                 }
             }
+        }
+        if let Some(lines) = self.config.wheel
+            && frame == base
+        {
+            let cursor = self.config.wheel_at.unwrap_or([
+                self.config.width as f64 * 0.5,
+                self.config.height as f64 * 0.5,
+            ]);
+            self.cursor = Some(PhysicalPosition::new(cursor[0], cursor[1]));
+            if let Some(viewer) = self.viewer.as_mut() {
+                viewer.wheel_at(lines, [cursor[0] as f32, cursor[1] as f32]);
+            }
+            self.wheel_easing = true;
+            log::info!(
+                "scripted wheel {lines:+.1} at ({:.0},{:.0})",
+                cursor[0],
+                cursor[1]
+            );
         }
     }
 
@@ -1288,6 +1356,14 @@ impl App {
                 return;
             };
             viewer.update(time);
+            if self.wheel_easing && !viewer.zoom_is_easing() {
+                self.wheel_easing = false;
+                let eye = match viewer.mode() {
+                    SceneMode::Plane => viewer.plane_camera.height,
+                    SceneMode::Globe => viewer.globe_camera.altitude(),
+                };
+                log::info!("scripted wheel glide settled at eye {eye:.0} m");
+            }
 
             // A headless viewer has no surface. The standalone host always
             // creates one, so a missing surface here is a programming error.

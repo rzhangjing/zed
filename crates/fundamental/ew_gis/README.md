@@ -9,7 +9,7 @@ rotated icons.
 
 | Area | Details |
 | --- | --- |
-| 3D globe | WGS84 ellipsoid, WebMercator imagery tiles, quadtree LOD (screen-space error), frustum + horizon culling, skirts, polar cap; one merged indexed draw; orbit (left drag) plus eye-altitude drag (middle drag) |
+| 3D globe | WGS84 ellipsoid, WebMercator imagery tiles, quadtree LOD (screen-space error), frustum + horizon culling, skirts, polar cap; one merged indexed draw; evenly lit surface (no day/night terminator); orbit (left drag, 0.05°/px) plus eye-altitude drag (middle drag) |
 | 2D map | Plate Carrée plane rendered as a **3D scene** (perspective camera, z = 0 plane), instanced tile quads, one draw; `Tab` switches 2D↔3D preserving center/zoom; panning left/right is unlimited (the centre wraps at ±180°) while crossing the antimeridian draws **only the world copies the viewport overlaps**, so east-of-180 content (and west-of-−180 content) stays visible; latitude is clamped so the visible span ends exactly at ±90°; wheel zoom keeps the point under the pointer fixed; zooming out stops when one world (360° of longitude) fills the viewport |
 | Tiles | Imagery providers `xyz` / `tms` / `wms` / `arcgis` / `single`, then local directory, then procedural fallback; 512² RGBA8 `texture_2d_array` with 64 layers (1 world base + 63 LRU); async fetch/decode workers; ≤4 uploads/frame |
 | Vector import | Shapefile (`.shp`) and GeoJSON → the existing batched plot pipeline (points, polylines, polygon fills); one shared palette; startup import with skipped/hole counters |
@@ -50,7 +50,7 @@ $env:ZED_EW_GIS_OPEN='1'
 | `Delete` / `Backspace` | Delete the selected shape | Delete the selected shape |
 | `Ctrl+Z` | Undo the last edit (drag or delete) | Undo the last edit |
 | `Esc` | Clear the selection (press again to quit) | Clear the selection (again to quit) |
-| Wheel | Zoom (camera height), anchored at the pointer | Zoom (orbit distance), anchored at the surface point under the pointer |
+| Wheel | Zoom (camera height), anchored at the pointer; one notch is ~8% and glides over ~12 frames | Zoom (orbit distance), anchored at the surface point under the pointer; same ~8% eased step |
 | `Tab` | Switch to 3D | Switch to 2D |
 
 Picking is CPU screen-space: layers are tried in the order **point > polyline >
@@ -97,8 +97,14 @@ changes the orbit distance, and then runs Newton on `yaw`/`pitch` (numeric
 Jacobian of the projection, ≤ 12 iterations, 0.25 px tolerance) until the anchor
 projects back onto the same pixel; the numeric Jacobian matters because the
 pixel-per-degree rate grows steeply near the limb, where a constant-rate step
-left several pixels of drift. When the cursor is above the limb no surface point
-exists and the zoom falls back to the plain axial one.
+left several pixels of drift. Pinching the last few degrees before the limb would
+ask the aim to swing by degrees per zoom step — the globe visibly slides sideways
+— so a 3D anchor further than 70% of the visible radius from the disc centre is
+dropped and the zoom falls back to the plain axial one; a cursor above the limb
+has no surface point at all and takes the same fallback. Both modes ease the step
+over a dozen frames (`ZOOM_EASE_PER_FRAME = 0.18`, per frame rather than per
+second, so irregular early frame times cannot produce one large step) and keep
+re-solving the anchor on every eased frame.
 
 ### Scripted input (screenshots and regression)
 
@@ -132,6 +138,12 @@ cargo run -p ew_gis -- --mode 3d --zoom 6 --zoom-at 900,430 `
 # pan across the seam: the same drag keeps moving the map (centre wraps)
 cargo run -p ew_gis -- --mode 2d --center 175,0 --zoom 3 --click-at 800,450 `
   --drag-by -1800,0 --frames 30 --screenshot target\ew-2d-pan-seam.png
+
+# the eased wheel path: one event per notch glides instead of jumping
+cargo run -p ew_gis -- --mode 3d --wheel 6 --frames 60 `
+  --screenshot target\ew-3d-wheel-eased.png
+cargo run -p ew_gis -- --mode 2d --center 120,30 --wheel 6 --wheel-at 1174,325 `
+  --frames 40 --screenshot target\ew-2d-wheel-eased.png
 ```
 
 `--click-at` / `--click-plot` go through the real `MouseInput`/`CursorMoved`
@@ -142,7 +154,11 @@ logs the resulting eye height/altitude; `--center LON,LAT` sets the starting
 centre before the zoom is applied (e.g. `--center 180,0` for the seam) without
 changing the eye height; `--zoom-at X,Y` anchors `--zoom` at that pixel and logs
 the anchor before and after (the world point in 2D, the surface lon/lat plus its
-pixel in 3D; both identical when the anchor holds).
+pixel in 3D; both identical when the anchor holds). `--wheel LINES` differs from
+`--zoom`: it feeds the eased interactive path (`--wheel-at X,Y` for the pixel),
+so the log shows the target when the event fires and
+`scripted wheel glide settled at eye …` once the glide stops, which is how the
+"smooth, not one big jump" behaviour is regression-tested.
 `--select-plot N` / `--move-plot DX,DY` /
 `--delete-plot` / `--undo-plot` are the deterministic document-level equivalents;
 `N` is the flattened shape index (points 0..199, then polyline 200, polygon 201,
@@ -151,12 +167,54 @@ circle 202, sector 203). `--pick-probe X,Y` logs what a click would hit and
 
 ### Imagery providers
 
+The default base map is **OpenStreetMap raster tiles, fetched online**: an
+empty command line already draws streets, water and labels in both 2D and 3D.
 `--imagery` (or `EW_GIS_IMAGERY`) selects the scheme; the fallback chain is
-still **online imagery → local tile directory → procedural**. `--online` enables
-the fetch, `--offline` keeps local + procedural, `--procedural` forces the
+still **online imagery → local tile directory → procedural**, so a blocked or
+offline network degrades to the local tree and then to the generator instead of
+failing to start. `--offline` keeps local + procedural, `--procedural` forces the
 generator. `--online/--offline/--procedural` are independent of the kind, so
 `--online --imagery wms ...` fetches WMS and `--offline` never touches the
 network.
+
+The default XYZ endpoint is `https://tile.openstreetmap.de/{z}/{x}/{y}.png`.
+`tile.openstreetmap.org` is deliberately *not* the default: it answers
+application traffic with `403` "not following the tile usage policy" pages (a
+globe view asks for ~60 tiles at once), and the OSM Foundation asks apps to run
+against their own tiles. Point `--tile-url` at your own tile server, or at a
+licensed/regional provider, for anything beyond a demo:
+
+```powershell
+# the canonical OSM endpoint (low volume only; may answer 403 for app traffic)
+--tile-url "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+# AMap street tiles (Chinese labels, no key; check the provider licence)
+--tile-url "https://webrd01.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}"
+# ArcGIS World Imagery (satellite, no key)
+--imagery arcgis
+```
+
+Proxy: `ureq` does not read proxy settings on its own, so the provider resolves
+
+one itself — `--proxy URL` wins, then `EW_GIS_PROXY`, then `HTTPS_PROXY` /
+`HTTPS_PROXY`-style environment variables (upper and lower case), then the
+Windows per-user proxy from the registry (`ProxyEnable`/`ProxyServer`). Both
+`host:port` and `http://host:port` forms are accepted, and the per-scheme
+`http=…;https=…` form prefers the `https` entry. A response whose content type
+is not `image/*` is treated as a failure (an HTML block page must never be
+decoded into the atlas as a tile), and that tile falls back to its parent or the
+procedural generator.
+
+Tile requests are paced (one start per ~60 ms across the worker threads) because
+the public OSM servers throttle bursts and then answer with 403 pages. A tile
+that still fails is **not** replaced by a procedural tile: the request is
+recorded as failed for 4 s, the cell keeps drawing its parent tile (or the layer-0
+world base), and the exact tile is retried afterwards. Without this, a 403 on one
+zoom step uploaded a procedural tile as that cell's permanent texture, so a
+zoomed-in view stayed a patchwork of OSM and the old basemap forever. The atlas
+holds 128 texture layers so a whole level plus its ancestors stay resident during
+a zoom transition, and the coarse levels z0..=2 are fetched at startup and never
+evicted (21 tiles): every deeper tile falls back to them, so zooming out shows OSM
+immediately instead of the procedural world base.
 
 | Kind | URL rule |
 | --- | --- |
@@ -176,6 +234,7 @@ they fit the atlas layer format.
 | Flag | Environment | Meaning |
 | --- | --- | --- |
 | `--imagery KIND` | `EW_GIS_IMAGERY` | `xyz`\|`tms`\|`wms`\|`arcgis`\|`single`\|`local` |
+| `--proxy URL` | `EW_GIS_PROXY` | HTTP proxy for tile fetches (default: detected) |
 | `--tile-url` | `EW_GIS_TILE_URL` | XYZ template |
 | `--tms-url` | `EW_GIS_TMS_URL` | TMS template |
 | `--arcgis-url` | `EW_GIS_ARCGIS_URL` | ArcGIS MapServer base |
@@ -391,6 +450,10 @@ records straight into its swapchain texture without a readback.
 | `target/ew-acceptance/2d-pan-past-seam.png` | scripted −1800 px drag from 175°E: the map keeps sliding past the seam (centre −131.4°) |
 | `target/ew-acceptance/2d-zoom-anchor.png` | `--zoom 6 --zoom-at 1180,260`: the point under the pointer is identical before and after |
 | `target/ew-acceptance/3d-zoom-anchor.png` | `--mode 3d --zoom 6 --zoom-at 900,430`: the surface point picked under the pointer projects back onto (900,430) after a six-stop zoom |
+| `target/ew-acceptance/3d-wheel-eased.png` | `--mode 3d --wheel 6`: six notches land at eye 6 251 256 m through the eased path (one 8% step glided per event) |
+| `target/ew-acceptance/2d-wheel-eased.png` | `--mode 2d --wheel 6 --wheel-at 1174,325`: the eased 2D zoom keeps the pixel on the same coastline (RGB 91,110,62 → 95,111,63) |
+| `target/ew-acceptance/3d-daylight.png` | `--mode 3d`: the globe is evenly lit — no sun terminator, no night side |
+| `target/ew-acceptance/3d-drag.png` | `--click-at 1120,650 --drag-by -400,0`: a 400 px drag turns the globe 20° (0.05°/px), so a flick no longer looks like a teleport |
 | `target/ew-acceptance/2d-plot-seam.png` | GeoJSON line + area crossing 180° drawn compactly, Hawaii in the eastern copy |
 | `target/ew-acceptance/3d-height-out.png` / `3d-height-in.png` | scripted middle-button drag: globe seen from the max altitude and from ~4,000 km |
 | `target/ew-acceptance/2d-height-out.png` | middle-button drag in 2D (eye height 9.0 → 23.0 Mm) |

@@ -33,8 +33,22 @@ pub const PLANE_MAX_HEIGHT: f64 = 80_000_000.0;
 
 /// Vertical drag distance that scales the eye altitude by `e`. A 900 px drag
 /// therefore spans ~15x in altitude, which matches the feel of the wheel zoom
-/// (the wheel uses 0.16 per line) without being as twitchy.
+/// without being as twitchy.
 pub const HEIGHT_DRAG_E_FOLD_PX: f64 = 320.0;
+
+/// Height change per wheel line in 2D, as an e-folding: one notch multiplies the
+/// eye height by `exp(-0.08)`, i.e. ~8%. Deliberately small — a notched wheel
+/// fires several lines per flick and the viewer eases toward the target height
+/// over `ZOOM_EASE_SECONDS`, so a larger step would read as a jump.
+pub const PLANE_WHEEL_E_FOLD: f64 = 0.08;
+/// Orbit-distance change per wheel line in 3D (same reasoning as
+/// [`PLANE_WHEEL_E_FOLD`]).
+pub const GLOBE_WHEEL_E_FOLD: f64 = 0.08;
+
+/// Degrees the globe turns per pixel of drag. A full window width is about 80°,
+/// which is roughly Cesium's `rotateEventTypes` rate; the old 0.16°/px turned a
+/// normal flick into what looked like a teleport.
+pub const GLOBE_ORBIT_DEG_PER_PIXEL: f64 = 0.05;
 
 /// Displayed latitude limit (degrees). The 2D plane shows exactly the
 /// `[-90, 90]` range: the camera centre is clamped so that the visible span
@@ -86,8 +100,10 @@ impl PlaneCamera {
     }
 
     pub fn zoom_wheel(&mut self, line_delta: f32) {
-        // Scroll up -> smaller altitude -> closer view.
-        let factor = (-line_delta * 0.16).exp() as f64;
+        // Scroll up -> smaller altitude -> closer view. The per-line step is
+        // small because the viewer eases to the target height over several
+        // frames instead of applying the whole change on the event.
+        let factor = (-line_delta as f64 * PLANE_WHEEL_E_FOLD).exp();
         self.height = (self.height * factor).clamp(PLANE_MIN_HEIGHT, PLANE_MAX_HEIGHT);
         // Zooming out widens the visible span, so the latitude clamp has to be
         // re-applied or the view could end up past a pole.
@@ -150,12 +166,23 @@ impl PlaneCamera {
     /// as an absolute coordinate: it is equal across a zoom that keeps the point
     /// under the cursor, up to a whole circumference at the seam.
     pub fn world_point_at(&self, cursor: [f64; 2], screen: [f64; 2]) -> [f64; 2] {
-        let mpp =
-            2.0 * self.height * (self.fov_y_deg * DEG_TO_RAD * 0.5).tan() / screen[1].max(1.0);
+        let mpp = self.meters_per_pixel(screen[1]);
         [
             self.center_lon * DEG_TO_RAD * EARTH_RADIUS + (cursor[0] - screen[0] * 0.5) * mpp,
             self.center_lat * DEG_TO_RAD * EARTH_RADIUS - (cursor[1] - screen[1] * 0.5) * mpp,
         ]
+    }
+
+    /// Put `anchor` (absolute plane metres) back under `cursor` at the current
+    /// height. The viewer calls this every frame while a wheel zoom is easing, so
+    /// the geography stays under the pointer for the whole glide.
+    pub fn recenter_on(&mut self, anchor: [f64; 2], cursor: [f64; 2], screen: [f64; 2]) {
+        let mpp = self.meters_per_pixel(screen[1]);
+        self.center_lon =
+            (anchor[0] - (cursor[0] - screen[0] * 0.5) * mpp) / (DEG_TO_RAD * EARTH_RADIUS);
+        self.center_lat =
+            (anchor[1] + (cursor[1] - screen[1] * 0.5) * mpp) / (DEG_TO_RAD * EARTH_RADIUS);
+        self.clamp_center();
     }
 
     /// Wheel zoom anchored at `cursor`: the geographic point under the pointer
@@ -165,13 +192,7 @@ impl PlaneCamera {
         let anchor = self.world_point_at(cursor, screen);
         self.zoom_wheel(lines);
         self.clamp_height(aspect);
-        let mpp =
-            2.0 * self.height * (self.fov_y_deg * DEG_TO_RAD * 0.5).tan() / screen[1].max(1.0);
-        self.center_lon =
-            (anchor[0] - (cursor[0] - screen[0] * 0.5) * mpp) / (DEG_TO_RAD * EARTH_RADIUS);
-        self.center_lat =
-            (anchor[1] + (cursor[1] - screen[1] * 0.5) * mpp) / (DEG_TO_RAD * EARTH_RADIUS);
-        self.clamp_center();
+        self.recenter_on(anchor, cursor, screen);
     }
 
     /// Camera position in the local render space (metres).
@@ -276,15 +297,15 @@ impl GlobeCamera {
     }
 
     pub fn orbit_pixels(&mut self, dx: f64, dy: f64) {
-        self.yaw_deg = (self.yaw_deg - dx * 0.16).rem_euclid(360.0);
+        self.yaw_deg = (self.yaw_deg - dx * GLOBE_ORBIT_DEG_PER_PIXEL).rem_euclid(360.0);
         if self.yaw_deg > 180.0 {
             self.yaw_deg -= 360.0;
         }
-        self.pitch_deg = (self.pitch_deg + dy * 0.16).clamp(-85.0, 85.0);
+        self.pitch_deg = (self.pitch_deg + dy * GLOBE_ORBIT_DEG_PER_PIXEL).clamp(-85.0, 85.0);
     }
 
     pub fn zoom_wheel(&mut self, line_delta: f32) {
-        let factor = (-line_delta * 0.12).exp() as f64;
+        let factor = (-line_delta as f64 * GLOBE_WHEEL_E_FOLD).exp();
         self.distance =
             (self.distance * factor).clamp(EARTH_RADIUS + GLOBE_MIN_ALTITUDE, GLOBE_MAX_DISTANCE);
     }
@@ -311,6 +332,21 @@ impl GlobeCamera {
             // surface point to hold, so the plain axial zoom is the right answer.
             return;
         };
+        self.recenter_on(anchor, cursor, screen, aspect, ellipsoid);
+    }
+
+    /// Put `anchor` (ECEF metres) back under `cursor` by rotating the orbit. The
+    /// viewer calls this every frame while a wheel zoom is easing, so the anchor
+    /// stays under the pointer for the whole glide.
+    pub fn recenter_on(
+        &mut self,
+        anchor: [f64; 3],
+        cursor: [f64; 2],
+        screen: [f64; 2],
+        aspect: f64,
+        ellipsoid: Ellipsoid,
+    ) {
+        let saved = (self.yaw_deg, self.pitch_deg);
         if self.align_anchor(anchor, cursor, screen, aspect, ellipsoid) {
             return;
         }
@@ -320,7 +356,15 @@ impl GlobeCamera {
         let (anchor_lon, anchor_lat, _anchor_height) = ellipsoid.to_geodetic(anchor);
         self.yaw_deg = anchor_lon;
         self.pitch_deg = anchor_lat.clamp(-85.0, 85.0);
-        self.align_anchor(anchor, cursor, screen, aspect, ellipsoid);
+        if self.align_anchor(anchor, cursor, screen, aspect, ellipsoid) {
+            return;
+        }
+        // Neither basin converged (the anchor sits past the pitch limit, say).
+        // Keep the new distance but put the aim back: a half-solved pose would
+        // read as the globe jumping sideways, which is exactly what an anchored
+        // zoom is supposed to prevent.
+        self.yaw_deg = saved.0;
+        self.pitch_deg = saved.1;
     }
 
     /// Rotate the orbit until `anchor` projects onto `cursor`, within a quarter
@@ -461,6 +505,40 @@ impl GlobeCamera {
             surface[1] + normal[1] * altitude,
             surface[2] + normal[2] * altitude,
         ]
+    }
+
+    /// Largest fraction of the globe's apparent radius at which a zoom anchor is
+    /// still pinned under the pointer. Pinning a point that is nearly on the limb
+    /// asks the aim to swing several degrees per zoom step, which reads as the
+    /// globe jumping sideways; past this ratio the zoom falls back to the view
+    /// axis, the way Cesium does when the pointer leaves the ellipsoid.
+    pub const MAX_ANCHOR_RADIUS_RATIO: f64 = 0.7;
+
+    /// Is `point` too close to the limb for a stable anchored zoom?
+    ///
+    /// Measured on screen rather than on the surface: the perspective compresses
+    /// the last few degrees before the limb, so a point 15° off the view axis can
+    /// already sit at 82% of the globe's visible radius.
+    pub fn anchor_is_near_limb(&self, point: [f64; 3], ellipsoid: Ellipsoid) -> bool {
+        let eye = self.eye_ecef(ellipsoid);
+        let to_point = [point[0] - eye[0], point[1] - eye[1], point[2] - eye[2]];
+        let point_length =
+            (to_point[0] * to_point[0] + to_point[1] * to_point[1] + to_point[2] * to_point[2])
+                .sqrt();
+        let eye_length = (eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]).sqrt();
+        if point_length <= 0.0 || eye_length <= 0.0 || eye_length <= ellipsoid.min_radius() {
+            return true;
+        }
+        // cos(angle) between "eye → point" and "eye → Earth centre"; -1 means
+        // the point is straight ahead, 0 means it is 90° off the axis.
+        let cosine = -(to_point[0] * eye[0] + to_point[1] * eye[1] + to_point[2] * eye[2])
+            / (point_length * eye_length);
+        let off_axis = cosine.clamp(-1.0, 1.0).acos();
+        let apparent_radius = (ellipsoid.min_radius() / eye_length).clamp(0.0, 1.0).asin();
+        if apparent_radius <= 1.0e-6 {
+            return false;
+        }
+        off_axis.sin() / apparent_radius.sin() > Self::MAX_ANCHOR_RADIUS_RATIO
     }
 
     /// Near/far planes for the globe projection.
@@ -788,6 +866,45 @@ mod tests {
                 after[1]
             );
         }
+    }
+
+    #[test]
+    fn globe_anchor_is_rejected_near_the_limb() {
+        let ellipsoid = Ellipsoid::WGS84;
+        let screen = [1600.0, 900.0];
+        let aspect = 16.0 / 9.0;
+        let camera = GlobeCamera::default();
+        // Dead centre of the globe: the anchor is stable enough to pin.
+        let centre = [800.0, 450.0];
+        let anchor = camera
+            .surface_point_at(centre, screen, aspect, ellipsoid)
+            .expect("the centre looks at the globe");
+        assert!(!camera.anchor_is_near_limb(anchor, ellipsoid));
+        // 82% of the visible radius: pinning this would swing the aim by degrees
+        // per zoom step, so the anchored path must refuse it.
+        let near_limb = [520.0, 300.0];
+        let anchor = camera
+            .surface_point_at(near_limb, screen, aspect, ellipsoid)
+            .expect("the limb still looks at the globe");
+        assert!(camera.anchor_is_near_limb(anchor, ellipsoid));
+    }
+
+    #[test]
+    fn orbit_drag_rate_is_calm() {
+        let mut camera = GlobeCamera::default();
+        camera.yaw_deg = 0.0;
+        camera.orbit_pixels(400.0, 0.0);
+        assert!(
+            (camera.yaw_deg + 20.0).abs() < 1.0e-9,
+            "a 400 px drag should turn 20°, not {}",
+            camera.yaw_deg
+        );
+        let mut camera = GlobeCamera::default();
+        camera.orbit_pixels(0.0, -10_000.0);
+        assert!(
+            (camera.pitch_deg + 85.0).abs() < 1.0e-9,
+            "pitch must stop at the pole instead of wrapping"
+        );
     }
 
     #[test]
