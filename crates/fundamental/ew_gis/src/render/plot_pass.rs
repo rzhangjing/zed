@@ -85,28 +85,64 @@ impl PlotPass {
         }
     }
 
-    /// Draw `copies` world copies of the three layers, in slot order.
+    /// Draw `copies` world copies of the three layers, in slot order. When the
+    /// scene carries draw groups (the layered element path) the ranges are
+    /// replayed in group order, so a low-order layer paints underneath a
+    /// high-order one even across different primitives.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, scene: &PlotScene, copies: usize) {
         for slot in 0..copies.min(PLOT_COPY_SLOTS) {
             let bind_group = &self.bind_groups[slot];
-            if scene.fill_vertex_count > 0 {
-                pass.set_pipeline(&self.fill_pipeline);
-                pass.set_bind_group(0, bind_group, &[]);
-                pass.set_vertex_buffer(0, scene.fill_buffer.slice(..));
-                pass.draw(0..scene.fill_vertex_count, 0..1);
+            if scene.groups.is_empty() {
+                self.draw_range(
+                    pass,
+                    bind_group,
+                    scene,
+                    0..scene.fill_vertex_count,
+                    0..scene.line_instance_count,
+                    0..scene.point_instance_count,
+                );
+                continue;
             }
-            if scene.line_instance_count > 0 {
-                pass.set_pipeline(&self.line_pipeline);
-                pass.set_bind_group(0, bind_group, &[]);
-                pass.set_vertex_buffer(0, scene.line_buffer.slice(..));
-                pass.draw(0..6, 0..scene.line_instance_count);
+            for group in &scene.groups {
+                self.draw_range(
+                    pass,
+                    bind_group,
+                    scene,
+                    group.fill.0..group.fill.1,
+                    group.lines.0..group.lines.1,
+                    group.points.0..group.points.1,
+                );
             }
-            if scene.point_instance_count > 0 {
-                pass.set_pipeline(&self.point_pipeline);
-                pass.set_bind_group(0, bind_group, &[]);
-                pass.set_vertex_buffer(0, scene.point_buffer.slice(..));
-                pass.draw(0..6, 0..scene.point_instance_count);
-            }
+        }
+    }
+
+    /// Draw one run of fill vertices, line instances and point instances.
+    fn draw_range(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        bind_group: &wgpu::BindGroup,
+        scene: &PlotScene,
+        fill: std::ops::Range<u32>,
+        lines: std::ops::Range<u32>,
+        points: std::ops::Range<u32>,
+    ) {
+        if !fill.is_empty() {
+            pass.set_pipeline(&self.fill_pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.set_vertex_buffer(0, scene.fill_buffer.slice(..));
+            pass.draw(fill, 0..1);
+        }
+        if !lines.is_empty() {
+            pass.set_pipeline(&self.line_pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.set_vertex_buffer(0, scene.line_buffer.slice(..));
+            pass.draw(0..6, lines);
+        }
+        if !points.is_empty() {
+            pass.set_pipeline(&self.point_pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.set_vertex_buffer(0, scene.point_buffer.slice(..));
+            pass.draw(0..6, points);
         }
     }
 }

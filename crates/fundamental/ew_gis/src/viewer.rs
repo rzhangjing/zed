@@ -35,17 +35,21 @@ use crate::data;
 use crate::data::mvt::MvtSource;
 use crate::gpu::GpuContext;
 use crate::gpu::frame::OffscreenTarget;
+use crate::gpu::pipelines::TextInstance;
 use crate::math::camera::{GlobeCamera, PlaneCamera};
 use crate::math::geo::{EARTH_CIRCUMFERENCE, EARTH_RADIUS, TileId};
 use crate::render::Renderer;
 use crate::scene::SceneMode;
 use crate::scene::globe::GlobeScene;
 use crate::scene::icons::{ICON_COUNT, IconDemo};
+use crate::scene::labels::{self, LabelBox};
 use crate::scene::mvt_layer::{self, MvtLayer};
 use crate::scene::pick::{self, ScreenProjection};
 use crate::scene::plane::PlaneScene;
-use crate::scene::plot::{DemoShapes, PlotDocument, PlotScene, PlotStats};
+use crate::scene::plot::element::{Element, Emphasis};
+use crate::scene::plot::{DemoShapes, ElementId, PlotCamera, PlotDocument, PlotScene, PlotStats};
 use crate::screenshot::{self, FrameRgba};
+use crate::text::TextEngine;
 use crate::tiles::TileSystem;
 use crate::tiles::provider::{ImageryOptions, ProviderConfig, TileSource};
 
@@ -85,6 +89,10 @@ pub struct ViewerOptions {
     pub zoom_at: Option<[f64; 2]>,
     /// Scripted initial camera centre, in degrees (lon, lat).
     pub center: Option<[f64; 2]>,
+    /// Icon resources given as `--icon NAME=PATH`, in load order.
+    pub icons: Vec<(String, String)>,
+    /// Directory of `.png`/`.svg` icons loaded by stem name (`--icon-dir`).
+    pub icon_dir: Option<String>,
 }
 
 impl Default for ViewerOptions {
@@ -105,6 +113,8 @@ impl Default for ViewerOptions {
             zoom: 0,
             zoom_at: None,
             center: None,
+            icons: Vec::new(),
+            icon_dir: None,
         }
     }
 }
@@ -166,8 +176,30 @@ pub struct Viewer {
     /// drag solves the orbit angles that keep this point under the cursor, so the
     /// ground follows the mouse exactly instead of at a guessed rate.
     globe_grab: Option<[f64; 3]>,
+    /// Label shaping, glyph atlas and screen-space placement.
+    pub text: TextEngine,
+    /// Label rectangles from the last layout; the left button grabs a label
+    /// before the plot gets a chance to pick a shape.
+    label_boxes: Vec<LabelBox>,
+    /// Label being dragged: its element id and the cursor at grab time.
+    label_drag: Option<(ElementId, [f32; 2])>,
+    /// Element picked by the last click (draw emphasis `Selected`).
+    selected: Option<ElementId>,
+    /// Element under the cursor (draw emphasis `Hover`).
+    hovered: Option<ElementId>,
+    /// Screen rectangle of an in-progress shift box selection.
+    selection_box: Option<[f32; 4]>,
+    /// Press position that started the box selection.
+    box_anchor: Option<[f32; 2]>,
+    /// Whether shift is held: a left drag then selects instead of panning.
+    shift: bool,
+    /// Keep the marquee on screen after the box selection finishes (scripted
+    /// acceptance runs photograph the rectangle).
+    hold_selection_box: bool,
     /// World copies of the plot geometry drawn this frame (1..=PLOT_COPY_SLOTS).
     plot_copies: usize,
+    /// PNG/SVG icon resources packed into the label atlas.
+    icon_library: crate::scene::plot::icon_image::IconLibrary,
     /// Wheel zoom in flight: the target eye distance plus the world anchor that
     /// must stay under the cursor while the eye eases toward it.
     zoom_ease: Option<ZoomEase>,
@@ -179,6 +211,16 @@ pub struct Viewer {
 /// so scrolling stops the picture within this window instead of creeping on for
 /// as long as the exponential tail would.
 const ZOOM_GLIDE_SECONDS: f32 = 0.12;
+
+/// Label text size in pixels. The atlas is sized for this scale; the detail
+/// table reuses it so a simple and a table label sit on the same baseline grid.
+const LABEL_FONT_PX: f32 = 13.0;
+
+/// Font file for labels: `EW_GIS_FONT` when set, otherwise the system YaHei
+/// that [`TextEngine`] loads by default.
+fn font_path() -> Option<PathBuf> {
+    std::env::var_os("EW_GIS_FONT").map(PathBuf::from)
+}
 
 /// Largest number of notches a single wheel event may contribute. Windows
 /// drivers sometimes report a whole burst for one detent; clamping keeps that
@@ -280,13 +322,21 @@ impl Viewer {
         let has_imports = !options.geojson.is_empty() || !options.shapefiles.is_empty();
         // A live MVT overlay needs a document the viewer can replace per tile
         // change, so it takes the explicit-document path even with no imports.
-        let plot = if has_imports || !options.demo || mvt_source.is_some() {
-            PlotScene::with_document(
-                &gpu,
-                PlotDocument::new(base_shapes.clone()),
-                options.mode,
-                globe.ellipsoid(),
-            )
+        // With the layer model enabled the legacy shape lists become elements on
+        // an "imported" layer, so one authoring model owns every shape.
+        let layers_on = plot_layers_enabled();
+        let mut document = PlotDocument::new(if layers_on {
+            DemoShapes::empty()
+        } else {
+            base_shapes.clone()
+        });
+        if layers_on {
+            document.import_shapes(&base_shapes);
+            document.populate_layer_demo();
+        }
+        let has_layers = !document.elements().is_empty();
+        let mut plot = if has_imports || !options.demo || mvt_source.is_some() || has_layers {
+            PlotScene::with_document(&gpu, document, options.mode, globe.ellipsoid())
         } else {
             // Default run: the built-in demo document, unchanged.
             PlotScene::new(&gpu, options.mode, globe.ellipsoid())
@@ -307,6 +357,26 @@ impl Viewer {
 
         let renderer = Renderer::new(&gpu, &tiles, &icons);
         let target = OffscreenTarget::new(&gpu.device, width, height, gpu.format);
+        let mut text = TextEngine::new(font_path().as_deref(), LABEL_FONT_PX);
+
+        // Icon resources are packed after the font so glyph and icon shelves do
+        // not interleave; the library then binds itself to the document icons.
+        let mut icon_library = crate::scene::plot::icon_image::IconLibrary::new();
+        for (name, path) in &options.icons {
+            match icon_library.add_file(name.clone(), std::path::Path::new(path), &mut text) {
+                Ok(index) => {
+                    log::info!("icon {name} loaded from {path} (#{index})");
+                }
+                Err(error) => log::warn!("icon {name} skipped: {error}"),
+            }
+        }
+        if let Some(dir) = options.icon_dir.as_deref() {
+            let loaded = icon_library.add_dir(std::path::Path::new(dir), &mut text);
+            log::info!("icon dir {dir}: {loaded} resource(s)");
+        }
+        if !icon_library.is_empty() {
+            icon_library.assign(plot.document_mut());
+        }
 
         let mut viewer = Self {
             gpu,
@@ -318,6 +388,15 @@ impl Viewer {
             mvt,
             renderer,
             target,
+            text,
+            label_boxes: Vec::new(),
+            label_drag: None,
+            selected: None,
+            hovered: None,
+            selection_box: None,
+            box_anchor: None,
+            shift: false,
+            hold_selection_box: false,
             plane_camera: PlaneCamera::default(),
             globe_camera: GlobeCamera::default(),
             mode: options.mode,
@@ -326,6 +405,7 @@ impl Viewer {
             drag_button: None,
             globe_grab: None,
             plot_copies: 1,
+            icon_library,
             zoom_ease: None,
             started: Instant::now(),
             frames: 0,
@@ -450,7 +530,7 @@ impl Viewer {
             viewer.gpu.width,
             viewer.gpu.height,
             ICON_COUNT,
-            Renderer::draw_calls(viewer.mode, viewer.plot_copies()),
+            Renderer::draw_calls(viewer.mode, viewer.plot_copies(), viewer.plot.draw_calls()),
             viewer.globe.config.label(),
             GlobeScene::max_vertices(),
             GlobeScene::max_indices(),
@@ -544,9 +624,308 @@ impl Viewer {
         })
     }
 
+    /// Lay out this frame's labels, upload the atlas when it changed, and keep
+    /// the label rectangles for hit-testing.
+    fn refresh_labels(&mut self, camera: &PlotCamera, copies: &[f64], screen: [f32; 2]) {
+        let mut frame = labels::layout(
+            self.plot.document(),
+            camera,
+            copies,
+            self.plot.anchor_plane,
+            self.mode,
+            self.globe.ellipsoid(),
+            screen,
+            &mut self.text,
+        );
+        let icons = labels::layout_icons(
+            self.plot.document(),
+            &self.icon_library,
+            camera,
+            copies,
+            self.plot.anchor_plane,
+            self.mode,
+            self.globe.ellipsoid(),
+            screen,
+            &mut self.text,
+        );
+        frame.instances.extend(icons);
+        self.label_boxes = frame.boxes.clone();
+        log::debug!(
+            "labels: {} instances, {} boxes: {:?}",
+            frame.instances.len(),
+            frame.boxes.len(),
+            self.label_boxes
+        );
+        if self.text.atlas_dirty() {
+            self.renderer
+                .text
+                .upload_atlas(&self.gpu, self.text.atlas_data());
+            self.text.atlas_uploaded();
+        }
+        self.renderer
+            .text
+            .set_screen(&self.gpu, screen[0], screen[1]);
+        frame.instances.extend(self.selection_box_instances());
+        self.renderer.text.upload(&self.gpu, &frame.instances);
+    }
+
+    /// Four border quads plus a translucent fill for the box selection.
+    fn selection_box_instances(&self) -> Vec<TextInstance> {
+        let Some(rect) = self.selection_box else {
+            return Vec::new();
+        };
+        let uv = self.text.white_uv();
+        let (x0, y0, x1, y1) = (rect[0], rect[1], rect[2], rect[3]);
+        let width = (x1 - x0).max(1.0);
+        let height = (y1 - y0).max(1.0);
+        let mut instances = Vec::with_capacity(5);
+        instances.push(TextInstance {
+            center_size: [(x0 + x1) * 0.5, (y0 + y1) * 0.5, width, height],
+            rot_pad: [0.0; 4],
+            uv_rect: uv,
+            color: [0.55, 0.85, 1.0, 0.12],
+        });
+        for (centre_x, centre_y, edge_w, edge_h) in [
+            ((x0 + x1) * 0.5, y0, width, 1.0),
+            ((x0 + x1) * 0.5, y1, width, 1.0),
+            (x0, (y0 + y1) * 0.5, 1.0, height),
+            (x1, (y0 + y1) * 0.5, 1.0, height),
+        ] {
+            instances.push(TextInstance {
+                center_size: [centre_x, centre_y, edge_w, edge_h],
+                rot_pad: [0.0; 4],
+                uv_rect: uv,
+                color: [0.75, 0.92, 1.0, 0.9],
+            });
+        }
+        instances
+    }
+
+    /// Topmost label whose rectangle contains `point`, if any.
+    fn label_at(&self, point: [f32; 2]) -> Option<ElementId> {
+        self.label_boxes
+            .iter()
+            .rev()
+            .find(|label| {
+                point[0] >= label.rect[0]
+                    && point[0] <= label.rect[2]
+                    && point[1] >= label.rect[1]
+                    && point[1] <= label.rect[3]
+            })
+            .map(|label| label.id)
+    }
+
+    /// Element under the cursor from the last hover pass.
+    pub fn hovered(&self) -> Option<ElementId> {
+        self.hovered
+    }
+
+    /// Element picked by the last click.
+    pub fn selected(&self) -> Option<ElementId> {
+        self.selected
+    }
+
+    /// Shift state, forwarded from the window's modifier events.
+    pub fn set_shift(&mut self, shift: bool) {
+        self.shift = shift;
+    }
+
+    /// Keep the selection marquee visible after the drag (scripted captures).
+    pub fn hold_selection_box(&mut self, hold: bool) {
+        self.hold_selection_box = hold;
+    }
+
+    /// Plot camera for the current mode, rebuilt from the live scene cameras.
+    fn current_plot_camera(&self) -> PlotCamera {
+        let screen = [self.gpu.width as f32, self.gpu.height as f32];
+        let aspect = self.gpu.aspect();
+        match self.mode {
+            SceneMode::Plane => self.plot.camera_plane(&self.plane_camera, aspect, screen),
+            SceneMode::Globe => {
+                let view = self.globe_camera.view(aspect, self.globe.ellipsoid());
+                self.plot.camera_globe(&view, screen)
+            }
+        }
+    }
+
+    /// Project a lon/lat to pixels for picking, trying each world copy in 2D.
+    fn project_lonlat(&self, lonlat: [f64; 2], camera: &PlotCamera) -> Option<[f32; 2]> {
+        let screen = camera.screen;
+        let world = match self.mode {
+            SceneMode::Plane => {
+                let point = crate::math::geo::lonlat_to_plane(lonlat[0], lonlat[1]);
+                [
+                    (point[0] - self.plot.anchor_plane[0]) as f32,
+                    (point[1] - self.plot.anchor_plane[1]) as f32,
+                    0.0,
+                ]
+            }
+            SceneMode::Globe => {
+                let point = self.globe.ellipsoid().point(lonlat[0], lonlat[1], 320.0);
+                [point[0] as f32, point[1] as f32, point[2] as f32]
+            }
+        };
+        let circumference = crate::math::geo::EARTH_CIRCUMFERENCE as f32;
+        let offsets = match self.mode {
+            SceneMode::Plane => [-circumference, 0.0, circumference],
+            SceneMode::Globe => [0.0, 0.0, 0.0],
+        };
+        offsets.into_iter().find_map(|offset| {
+            let clip =
+                camera.view_proj * glam::Vec4::new(world[0] + offset, world[1], world[2], 1.0);
+            if clip.w <= 1.0e-6 {
+                return None;
+            }
+            let pixel = [
+                (clip.x / clip.w * 0.5 + 0.5) * screen[0],
+                (0.5 - clip.y / clip.w * 0.5) * screen[1],
+            ];
+            (pixel[0].is_finite()
+                && pixel[1].is_finite()
+                && pixel[0] >= 0.0
+                && pixel[0] <= screen[0]
+                && pixel[1] >= 0.0
+                && pixel[1] <= screen[1])
+                .then_some(pixel)
+        })
+    }
+
+    /// Topmost element (label box first) under `point`, if any.
+    fn element_at(&self, point: [f32; 2], camera: &PlotCamera) -> Option<ElementId> {
+        if let Some(id) = self.label_at(point) {
+            return Some(id);
+        }
+        self.plot
+            .document()
+            .pick_element(point, |lonlat| self.project_lonlat(lonlat, camera))
+    }
+
+    /// Re-derive emphasis from the current selection and hover.
+    fn apply_emphasis(&mut self) {
+        let ids: Vec<ElementId> = self
+            .plot
+            .document()
+            .elements()
+            .iter()
+            .map(|element| element.id())
+            .collect();
+        for id in ids {
+            let emphasis = if Some(id) == self.selected {
+                Emphasis::Selected
+            } else if Some(id) == self.hovered {
+                Emphasis::Hover
+            } else {
+                Emphasis::None
+            };
+            self.plot.document_mut().set_element_emphasis(id, emphasis);
+        }
+    }
+
+    /// Select the topmost element at `point`, clearing hover and the previous
+    /// selection. Returns the picked id.
+    pub fn select_at(&mut self, point: [f32; 2]) -> Option<ElementId> {
+        let camera = self.current_plot_camera();
+        let id = self.element_at(point, &camera);
+        self.selected = id;
+        self.hovered = None;
+        self.apply_emphasis();
+        log::info!("select at ({:.0},{:.0}) -> {id:?}", point[0], point[1]);
+        id
+    }
+
+    /// Clear the selection (all elements drop to `Emphasis::None`).
+    pub fn clear_selection(&mut self) {
+        self.selected = None;
+        self.hovered = None;
+        self.apply_emphasis();
+    }
+
+    /// Select every element intersecting a screen rectangle (shift drag).
+    pub fn select_in_box(&mut self, rect: [f32; 4]) -> Vec<ElementId> {
+        let Some(projection) = self.projection() else {
+            log::warn!("box select needs a screen projection; ignored");
+            return Vec::new();
+        };
+        let corners = [
+            projection.pixel_to_lonlat([rect[0], rect[1]]),
+            projection.pixel_to_lonlat([rect[2], rect[1]]),
+            projection.pixel_to_lonlat([rect[0], rect[3]]),
+            projection.pixel_to_lonlat([rect[2], rect[3]]),
+        ];
+        let mut lon = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut lat = (f64::INFINITY, f64::NEG_INFINITY);
+        for corner in corners.into_iter().flatten() {
+            lon.0 = lon.0.min(corner[0]);
+            lon.1 = lon.1.max(corner[0]);
+            lat.0 = lat.0.min(corner[1]);
+            lat.1 = lat.1.max(corner[1]);
+        }
+        if !lon.0.is_finite() || !lat.0.is_finite() {
+            log::info!("box select fell outside the map; nothing selected");
+            return Vec::new();
+        }
+        let selected = self
+            .plot
+            .document()
+            .box_select([lon.0, lat.0, lon.1, lat.1]);
+        let ids: Vec<ElementId> = self
+            .plot
+            .document()
+            .elements()
+            .iter()
+            .map(|element| element.id())
+            .collect();
+        for id in ids {
+            let emphasis = if selected.contains(&id) {
+                Emphasis::Selected
+            } else {
+                Emphasis::None
+            };
+            self.plot.document_mut().set_element_emphasis(id, emphasis);
+        }
+        self.selected = selected.first().copied();
+        self.hovered = None;
+        log::info!(
+            "box select {}x{} px: {} element(s) {:?}",
+            (rect[2] - rect[0]).abs(),
+            (rect[3] - rect[1]).abs(),
+            selected.len(),
+            selected
+        );
+        selected
+    }
+
     /// Cursor motion: a grabbed shape follows the pointer, otherwise the held
     /// button decides between pan/orbit (left) and eye-height drag (middle).
     pub fn mouse_move(&mut self, x: f32, y: f32) {
+        if let Some((id, previous)) = self.label_drag {
+            let dx = x - previous[0];
+            let dy = y - previous[1];
+            if dx != 0.0 || dy != 0.0 {
+                self.plot.document_mut().drag_label(id, dx, dy);
+                self.label_drag = Some((id, [x, y]));
+            }
+            self.cursor = Some([x, y]);
+            return;
+        }
+        if let Some(anchor) = self.box_anchor {
+            self.selection_box = Some([
+                anchor[0].min(x),
+                anchor[1].min(y),
+                anchor[0].max(x),
+                anchor[1].max(y),
+            ]);
+            self.cursor = Some([x, y]);
+            return;
+        }
+        if self.drag_button.is_none() && !self.shift {
+            let camera = self.current_plot_camera();
+            let hovered = self.element_at([x, y], &camera);
+            if hovered != self.hovered {
+                self.hovered = hovered;
+                self.apply_emphasis();
+            }
+        }
         let cursor = [x, y];
         let anchor = self.plot.document().drag_anchor();
         if let Some(anchor) = anchor {
@@ -633,6 +1012,22 @@ impl Viewer {
     pub fn mouse_down_button(&mut self, x: f32, y: f32, button: PointerButton) {
         self.mouse_move(x, y);
         if button == PointerButton::Left {
+            // A label sits above the shapes it annotates: grabbing one drags the
+            // label, not the camera or the shape underneath.
+            if let Some(id) = self.label_at([x, y]) {
+                self.label_drag = Some((id, [x, y]));
+                self.drag_button = Some(button);
+                log::debug!("label {id:?} grabbed at ({x:.0},{y:.0})");
+                return;
+            }
+            if self.shift {
+                // Shift drag rubber-bands a selection instead of panning.
+                self.box_anchor = Some([x, y]);
+                self.selection_box = Some([x, y, x, y]);
+                self.drag_button = Some(button);
+                return;
+            }
+            self.select_at([x, y]);
             self.press_plot([x, y]);
             if self.mode == SceneMode::Globe {
                 // Grab the terrain under the press so the drag can carry it with
@@ -661,6 +1056,32 @@ impl Viewer {
             return;
         }
         if button == PointerButton::Left {
+            if let Some(anchor) = self.box_anchor.take() {
+                let cursor = self.cursor.unwrap_or(anchor);
+                let rect = [
+                    anchor[0].min(cursor[0]),
+                    anchor[1].min(cursor[1]),
+                    anchor[0].max(cursor[0]),
+                    anchor[1].max(cursor[1]),
+                ];
+                self.selection_box = if self.hold_selection_box {
+                    Some(rect)
+                } else {
+                    None
+                };
+                self.drag_button = None;
+                if (rect[2] - rect[0]) > 2.0 && (rect[3] - rect[1]) > 2.0 {
+                    self.select_in_box(rect);
+                } else {
+                    self.select_at([cursor[0], cursor[1]]);
+                }
+                return;
+            }
+            if let Some((id, _)) = self.label_drag.take() {
+                log::debug!("label {id:?} released");
+                self.drag_button = None;
+                return;
+            }
             self.release_plot();
             if let (Some(anchor), Some(cursor)) = (self.globe_grab, self.cursor) {
                 let screen = [self.gpu.width as f64, self.gpu.height as f64];
@@ -978,6 +1399,19 @@ impl Viewer {
                     .collect();
                 self.plot_copies = cameras.len();
                 self.renderer.set_plot_cameras(gpu, &cameras);
+                let label_camera = cameras.first();
+                match label_camera {
+                    Some(camera) => self.refresh_labels(camera, &offsets, screen),
+                    None => {
+                        let camera = self.plot.camera_plane_at(
+                            &self.plane_camera,
+                            gpu.aspect(),
+                            screen,
+                            0.0,
+                        );
+                        self.refresh_labels(&camera, &offsets, screen);
+                    }
+                }
             }
             SceneMode::Globe => {
                 // The view and the LOD traversal both use the ellipsoid from the
@@ -1016,6 +1450,7 @@ impl Viewer {
                 let plot_camera = self.plot.camera_globe(&view, screen);
                 self.renderer.set_plot_camera(gpu, &plot_camera);
                 self.plot_copies = 1;
+                self.refresh_labels(&plot_camera, &[], screen);
             }
         }
     }
@@ -1076,6 +1511,11 @@ impl Viewer {
     /// once left a stale uniform drawing the demo shapes at the screen edge.
     pub fn plot_copies(&self) -> usize {
         self.plot_copies
+    }
+
+    /// Draw calls the layered plot emits for one world copy.
+    pub fn plot_draw_calls(&self) -> u32 {
+        self.plot.draw_calls()
     }
 
     // ── HUD fragments ────────────────────────────────────────────────────────
@@ -1283,6 +1723,15 @@ impl Viewer {
         } else {
             log::info!("plot: Ctrl+Z ignored, nothing to undo");
         }
+    }
+}
+
+/// `EW_GIS_PLOT_LAYERS=1` adds the layered demonstration elements (two layers,
+/// one group, a hovered line and a selected area) to the demo document.
+fn plot_layers_enabled() -> bool {
+    match std::env::var("EW_GIS_PLOT_LAYERS") {
+        Ok(value) => value != "0" && !value.is_empty(),
+        Err(_) => false,
     }
 }
 

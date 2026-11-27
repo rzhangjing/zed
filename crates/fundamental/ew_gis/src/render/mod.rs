@@ -10,6 +10,7 @@
 pub mod globe_pass;
 pub mod icon_pass;
 pub mod plot_pass;
+pub mod text_pass;
 pub mod tile_pass;
 
 use crate::gpu::GpuContext;
@@ -22,6 +23,7 @@ use crate::tiles::TileSystem;
 pub use globe_pass::GlobePass;
 pub use icon_pass::IconPass;
 pub use plot_pass::PlotPass;
+pub use text_pass::TextPass;
 pub use tile_pass::TilePass;
 
 pub struct Renderer {
@@ -29,6 +31,7 @@ pub struct Renderer {
     pub icon: IconPass,
     pub globe: GlobePass,
     pub plot: PlotPass,
+    pub text: TextPass,
 }
 
 impl Renderer {
@@ -37,11 +40,13 @@ impl Renderer {
         let icon = IconPass::new(gpu, gpu.format, &icons.view, &icons.sampler);
         let globe = GlobePass::new(gpu, gpu.format, &tiles.array.view, &tiles.array.sampler);
         let plot = PlotPass::new(gpu, gpu.format);
+        let text = TextPass::new(gpu, gpu.format);
         Self {
             tile,
             icon,
             globe,
             plot,
+            text,
         }
     }
 
@@ -123,19 +128,24 @@ impl Renderer {
                 self.tile.draw(&mut pass);
                 self.plot.draw(&mut pass, plot, plot_copies);
                 self.icon.draw(&mut pass, &icons.buffer);
+                self.text.draw(&mut pass);
             }
             SceneMode::Globe => {
                 self.globe.draw(&mut pass, globe);
                 self.plot.draw(&mut pass, plot, plot_copies);
                 self.icon.draw(&mut pass, &icons.buffer);
+                self.text.draw(&mut pass);
             }
         }
     }
 
     /// Draw calls per frame: the base map (tile or globe) + three plot layers per
-    /// world copy + icons. A plot layer with no geometry skips its draw, so this
-    /// is the fixed upper bound the report quotes.
-    pub fn draw_calls(_mode: SceneMode, plot_copies: usize) -> u32 {
-        2 + 3 * plot_copies.max(1) as u32
+    /// world copy + icons + the label pass. A layer with no geometry skips its
+    /// draw, so this is the fixed upper bound the report quotes.
+    /// Draw calls per frame: the base map (tile or globe) + the plot ranges of
+    /// every world copy + icons + the label pass. A range with no geometry skips
+    /// its draw, so `plot_draws` comes from the scene's draw groups.
+    pub fn draw_calls(_mode: SceneMode, plot_copies: usize, plot_draws: u32) -> u32 {
+        3 + plot_draws * plot_copies.max(1) as u32
     }
 }

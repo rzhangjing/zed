@@ -83,12 +83,26 @@ pub struct Config {
     pub wheel_at: Option<[f64; 2]>,
     /// Scripted initial camera centre, in degrees (lon, lat).
     pub center: Option<[f64; 2]>,
+    /// Scripted click selection of a plot element (`--select-at X,Y`).
+    pub select_at: Option<[f64; 2]>,
+    /// Scripted shift box selection, in pixels (`--box-select X0,Y0,X1,Y1`).
+    pub box_select: Option<[f32; 4]>,
+    /// Scripted shift drag that leaves the marquee on screen
+    /// (`--box-drag X0,Y0,X1,Y1`), for the acceptance screenshot.
+    pub box_drag: Option<[f32; 4]>,
+    /// Scripted hover probe (`--hover-at X,Y`): move the cursor there and log
+    /// which element it emphasises.
+    pub hover_at: Option<[f64; 2]>,
     /// MVT vector tile URL template (`--mvt-url` / `EW_GIS_MVT_URL`).
     pub mvt_url: Option<String>,
     /// MVT local tile root (`--mvt-dir` / `EW_GIS_MVT_DIR`).
     pub mvt_dir: Option<PathBuf>,
     /// Resident/visible MVT tile cap (`--mvt-max-tiles`).
     pub mvt_max_tiles: usize,
+    /// Icon resources (`--icon NAME=PATH`, repeatable), in load order.
+    pub icons: Vec<(String, String)>,
+    /// Directory of `.png`/`.svg` icons loaded by stem name (`--icon-dir`).
+    pub icon_dir: Option<String>,
 }
 
 impl Default for Config {
@@ -123,9 +137,15 @@ impl Default for Config {
             wheel: None,
             wheel_at: None,
             center: None,
+            select_at: None,
+            box_select: None,
+            box_drag: None,
+            hover_at: None,
             mvt_url: None,
             mvt_dir: None,
             mvt_max_tiles: mvt_layer::DEFAULT_MAX_TILES,
+            icons: Vec::new(),
+            icon_dir: None,
         }
     }
 }
@@ -146,6 +166,10 @@ impl Config {
             || self.undo_plot
             || self.pick_probe.is_some()
             || self.wheel.is_some()
+            || self.select_at.is_some()
+            || self.box_select.is_some()
+            || self.box_drag.is_some()
+            || self.hover_at.is_some()
     }
 
     pub fn from_args_and_env() -> Self {
@@ -376,6 +400,42 @@ impl Config {
                 value if value.starts_with("--center=") => {
                     config.center = parse_point(&value[9..]);
                 }
+                "--select-at" => {
+                    if let Some(value) = next().and_then(parse_point) {
+                        config.select_at = Some(value);
+                        index += 1;
+                    }
+                }
+                value if value.starts_with("--select-at=") => {
+                    config.select_at = parse_point(&value[12..]);
+                }
+                "--hover-at" => {
+                    if let Some(value) = next().and_then(parse_point) {
+                        config.hover_at = Some(value);
+                        index += 1;
+                    }
+                }
+                value if value.starts_with("--hover-at=") => {
+                    config.hover_at = parse_point(&value[11..]);
+                }
+                "--box-select" => {
+                    if let Some(value) = next().and_then(parse_rect) {
+                        config.box_select = Some(value);
+                        index += 1;
+                    }
+                }
+                value if value.starts_with("--box-select=") => {
+                    config.box_select = parse_rect(&value[13..]);
+                }
+                "--box-drag" => {
+                    if let Some(value) = next().and_then(parse_rect) {
+                        config.box_drag = Some(value);
+                        index += 1;
+                    }
+                }
+                value if value.starts_with("--box-drag=") => {
+                    config.box_drag = parse_rect(&value[11..]);
+                }
                 "--no-demo" => config.no_demo = true,
                 "--mvt-max-tiles" => {
                     if let Some(value) = next().and_then(|value| value.parse::<usize>().ok()) {
@@ -456,7 +516,9 @@ impl Config {
                         || parse_path_flag(&args, &mut index, "--shape", &mut config.shapefiles)
                         || parse_path_flag(&args, &mut index, "--geojson", &mut config.geojson)
                         || parse_string_flag(&args, &mut index, "--mvt-url", &mut config.mvt_url)
-                        || parse_opt_path_flag(&args, &mut index, "--mvt-dir", &mut config.mvt_dir);
+                        || parse_opt_path_flag(&args, &mut index, "--mvt-dir", &mut config.mvt_dir)
+                        || parse_icon_flag(&args, &mut index, &mut config.icons)
+                        || parse_string_flag(&args, &mut index, "--icon-dir", &mut config.icon_dir);
                     if !handled {
                         log::warn!("ignoring unknown argument {other:?}");
                     }
@@ -545,6 +607,18 @@ fn parse_point(value: &str) -> Option<[f64; 2]> {
     Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
 }
 
+/// Parse `X0,Y0,X1,Y1` (a screen rectangle) for `--box-select`.
+fn parse_rect(value: &str) -> Option<[f32; 4]> {
+    let numbers: Vec<f32> = value
+        .split(',')
+        .map(|part| part.trim().parse().ok())
+        .collect::<Option<Vec<f32>>>()?;
+    match numbers.as_slice() {
+        [x0, y0, x1, y1] => Some([*x0, *y0, *x1, *y1]),
+        _ => None,
+    }
+}
+
 /// Consume one string-valued provider option, in either `--flag value` or
 /// `--flag=value` form. Returns true when the argument was consumed.
 fn parse_string_flag(
@@ -574,6 +648,33 @@ fn parse_string_flag(
         }
         None => false,
     }
+}
+
+/// Consume a repeatable `--icon NAME=PATH` option.
+fn parse_icon_flag(args: &[String], index: &mut usize, target: &mut Vec<(String, String)>) -> bool {
+    let mut value: Option<String> = None;
+    let Some(arg) = args.get(*index) else {
+        return false;
+    };
+    if arg == "--icon" {
+        let Some(raw) = args.get(*index + 1) else {
+            return false;
+        };
+        value = Some(raw.clone());
+        *index += 1;
+    } else if let Some(raw) = arg.strip_prefix("--icon=") {
+        value = Some(raw.to_string());
+    }
+    let Some(value) = value else {
+        return false;
+    };
+    match value.split_once('=') {
+        Some((name, path)) if !name.trim().is_empty() && !path.trim().is_empty() => {
+            target.push((name.trim().to_string(), path.trim().to_string()));
+        }
+        _ => log::warn!("--icon expects NAME=PATH, ignoring {value:?}"),
+    }
+    true
 }
 
 /// Consume a repeatable path option (`--shape`, `--geojson`).
@@ -726,6 +827,12 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                --wheel LINES         scripted wheel notches through the eased interactive path\n\
                                      (one notch is ~8%, glided over a few frames)\n\
                --wheel-at X,Y        anchor the scripted wheel at this pixel\n\
+               --select-at X,Y       click-select the plot element at this pixel\n\
+               --hover-at X,Y        hover the cursor there and log the highlighted element\n\
+               --box-select X0,Y0,X1,Y1\n\
+                                     select every element the rectangle touches\n\
+               --box-drag X0,Y0,X1,Y1\n\
+                                     shift-drag the rectangle and keep the marquee on screen\n\
              \n\
              Environment:\n\
                EW_GIS_SCREENSHOT     screenshot path (same as --screenshot)\n\
@@ -900,6 +1007,8 @@ impl App {
                 zoom: self.config.zoom,
                 zoom_at: self.config.zoom_at,
                 center: self.config.center,
+                icons: self.config.icons.clone(),
+                icon_dir: self.config.icon_dir.clone(),
             },
         )
         .map_err(|error| format!("create viewer: {error}"))?;
@@ -915,7 +1024,7 @@ impl App {
             viewer.gpu.width,
             viewer.gpu.height,
             ICON_COUNT,
-            Renderer::draw_calls(viewer.mode, viewer.plot_copies()),
+            Renderer::draw_calls(viewer.mode, viewer.plot_copies(), viewer.plot_draw_calls()),
             viewer.globe.config.label(),
             crate::scene::globe::GlobeScene::max_vertices(),
             crate::scene::globe::GlobeScene::max_indices(),
@@ -948,7 +1057,7 @@ impl App {
         }
     }
 
-    /// The world → pixel mapping for the active mode, using exactly the camera
+    /// The world 鈫?pixel mapping for the active mode, using exactly the camera
     /// state the next frame will render with.
     fn plot_projection(&self) -> Option<ScreenProjection> {
         self.viewer.as_ref().and_then(Viewer::projection)
@@ -1090,6 +1199,59 @@ impl App {
                 cursor[0],
                 cursor[1]
             );
+        }
+        if let Some(rect) = self.config.box_drag {
+            if frame == base {
+                if let Some(viewer) = self.viewer.as_mut() {
+                    viewer.set_shift(true);
+                    viewer.hold_selection_box(true);
+                }
+                self.cursor = Some(PhysicalPosition::new(rect[0] as f64, rect[1] as f64));
+                self.pointer_button(ElementState::Pressed, PointerButton::Left);
+            } else if frame == base + 1 {
+                self.pointer_moved(PhysicalPosition::new(rect[2] as f64, rect[3] as f64));
+            } else if frame == base + 2 {
+                self.pointer_button(ElementState::Released, PointerButton::Left);
+                log::info!(
+                    "scripted box drag ({:.0},{:.0}) -> ({:.0},{:.0}) marquee kept for the screenshot",
+                    rect[0],
+                    rect[1],
+                    rect[2],
+                    rect[3]
+                );
+            }
+        }
+        if let Some(point) = self.config.hover_at {
+            if frame == base {
+                self.cursor = Some(PhysicalPosition::new(point[0], point[1]));
+                self.pointer_moved(PhysicalPosition::new(point[0], point[1]));
+                if let Some(viewer) = self.viewer.as_mut() {
+                    log::info!(
+                        "scripted hover at ({:.0},{:.0}) -> {:?}",
+                        point[0],
+                        point[1],
+                        viewer.hovered()
+                    );
+                }
+            }
+        }
+        if frame == base + 1 {
+            if let Some(point) = self.config.select_at {
+                self.cursor = Some(PhysicalPosition::new(point[0], point[1]));
+                if let Some(viewer) = self.viewer.as_mut() {
+                    let id = viewer.select_at([point[0] as f32, point[1] as f32]);
+                    log::info!(
+                        "scripted select at ({:.0},{:.0}) -> {id:?}",
+                        point[0],
+                        point[1]
+                    );
+                }
+            }
+            if let Some(rect) = self.config.box_select
+                && let Some(viewer) = self.viewer.as_mut()
+            {
+                viewer.select_in_box(rect);
+            }
         }
     }
 
@@ -1267,7 +1429,7 @@ impl App {
             plot.rebuilds,
             plot.rebuild_ms,
             plot.tessellate_ms,
-            Renderer::draw_calls(viewer.mode, viewer.plot_copies())
+            Renderer::draw_calls(viewer.mode, viewer.plot_copies(), viewer.plot_draw_calls())
         );
         let mvt_text = viewer.mvt_summary();
         match viewer.mode {
@@ -1284,7 +1446,11 @@ impl App {
                     if avg > 0.0 { 1000.0 / avg } else { 0.0 },
                     min,
                     max,
-                    Renderer::draw_calls(viewer.mode, viewer.plot_copies()),
+                    Renderer::draw_calls(
+                        viewer.mode,
+                        viewer.plot_copies(),
+                        viewer.plot_draw_calls()
+                    ),
                     stats.visible_tiles,
                     stats.exact_tiles,
                     stats.fallback_tiles,
@@ -1309,7 +1475,11 @@ impl App {
                     if avg > 0.0 { 1000.0 / avg } else { 0.0 },
                     min,
                     max,
-                    Renderer::draw_calls(viewer.mode, viewer.plot_copies()),
+                    Renderer::draw_calls(
+                        viewer.mode,
+                        viewer.plot_copies(),
+                        viewer.plot_draw_calls()
+                    ),
                     globe.visible_tiles,
                     globe.exact_tiles,
                     globe.fallback_tiles,
@@ -1534,7 +1704,11 @@ impl App {
                             globe.indices,
                             globe.rebuild_ms,
                             globe.geometry_changed,
-                            Renderer::draw_calls(viewer.mode, viewer.plot_copies()),
+                            Renderer::draw_calls(
+                                viewer.mode,
+                                viewer.plot_copies(),
+                                viewer.plot_draw_calls()
+                            ),
                             self.last_title
                         );
                     }
@@ -1649,6 +1823,9 @@ impl ApplicationHandler for App {
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
+                if let Some(viewer) = self.viewer.as_mut() {
+                    viewer.set_shift(self.modifiers.shift_key());
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer_moved(position);

@@ -46,6 +46,9 @@ $env:ZED_EW_GIS_OPEN='1'
 | Left drag (empty space) | Pan | Orbit, carrying the terrain under the pointer (yaw/pitch) |
 | Middle drag | Eye height (drag down = zoom out) | Eye altitude (drag down = climb) |
 | Left click on a plot shape | Select + start dragging that shape | Select + start dragging that shape |
+| Left click on an element label | Grab the label (drag moves it, leader follows) | Same |
+| Click an element, then hover another | Selected stays bright, hovered thickens | Same |
+| `Shift` + left drag | Box select every element the rectangle touches | Same |
 | Left drag after a shape is grabbed | Move the shape | Move the shape |
 | `Delete` / `Backspace` | Delete the selected shape | Delete the selected shape |
 | `Ctrl+Z` | Undo the last edit (drag or delete) | Undo the last edit |
@@ -424,7 +427,179 @@ records straight into its swapchain texture without a readback.
   (`2D`: ray ∩ z=0 plane, `3D`: ray ∩ WGS84). The 2D result equals the classic
   `dx · meters_per_pixel` mapping, which the tests cross-check.
 
+## Plotting model (P0)
+
+The plotting overlay has a layered element model. Every element type lives in its
+own file and implements the same `Element` trait, so the method names are
+identical across point / line / area / icon / label:
+
+```
+src/scene/plot/element.rs   # ElementId, ElementKind, Emphasis, CommonStyle, LabelSpec, trait Element
+src/scene/plot/layers.rs    # Layer, Group, GroupId, LayerId, Layers
+src/scene/plot/point.rs     # PointElement
+src/scene/plot/line.rs      # LineElement
+src/scene/plot/area.rs      # AreaElement
+src/scene/plot/icon.rs      # IconElement
+src/scene/plot/label.rs     # LabelElement
+```
+
+Shared API: `id`, `kind`, `layer` / `set_layer`, `groups` / `set_groups` /
+`add_group`, `enabled` / `set_enabled`, `is_visible` / `set_visible`,
+`emphasis` / `set_emphasis`, `label` / `label_mut` / `set_label`, `style` /
+`set_style`, plus the resolved `resolved_fill` / `resolved_stroke` /
+`resolved_stroke_px` helpers.
+
+Layers are flat (`Layer { id, name, order, enabled, visible, opacity, locked }`)
+and are drawn in ascending `order`; groups are a many-to-many tag
+(`Group { id, name, enabled, visible }`). **Any hidden or disabled group hides
+the element**, and an element draws only when every level agrees:
+
+```
+element.enabled && element.visible
+    && layer.enabled && layer.visible
+    && groups.iter().all(|g| g.enabled && g.visible)
+```
+
+`PlotDocument` gained the authoring API:
+
+```rust
+let zones = document.layers_mut().add_layer("zones", -10);
+let alerts = document.layers_mut().add_group("alerts");
+
+let area = document.add_area(zones, ring);
+let line = document.add_line(zones, path);
+let point = document.add_point(zones, 116.4, 39.9, 10.0);
+let icon = document.add_icon(zones, 116.4, 39.9, 28.0, 0);
+let label = document.add_label(zones, 116.4, 39.9, LabelSpec::table("Unit A", rows, 2));
+
+document.set_element_groups(point, vec![alerts]);
+document.set_element_emphasis(area, Emphasis::Selected);
+document.layers_mut().set_layer_visible(zones, false);
+document.layers_mut().set_group_enabled(alerts, false);   // hides every tagged element
+document.set_element_label(point, Some(LabelSpec::simple("CP")));
+document.drag_label(label, 24.0, -10.0);                  // screen-space, anchor fixed
+
+let drawn = document.draw_list();                         // visibility-filtered, draw order
+let hits = document.box_select([110.0, 20.0, 126.0, 34.0]); // bounds intersect
+```
+
+`EW_GIS_PLOT_LAYERS=1` adds the demonstration document (two layers, one group, a
+hovered corridor, a selected area, six markers, three icon markers and a
+detail-table label).
+
+Render coverage: points, lines and areas tessellate through the three batches in
+2D and 3D; icons draw from PNG/SVG resources (or symbol glyphs `● ◆ ▲ ■ ★ ✚ ✈ ⚑`
+when no resource is bound) through the text pass, and labels draw as plates with a
+border, a simple tag or a `title + rows + columns` table, a declutter pass, an
+optional leader line and a draggable `offset_px`
+(`target/ew-acceptance/plot-labels-2d.png`, `plot-layers-3d.png`). Layer `opacity`
+multiplies every emitted colour, `enabled`/`visible` gate element, layer and group.
+
+### Element style surface
+
+Everything below is settable per element (the same names exist on every type
+through `Element`):
+
+| Element | Settable today |
+| --- | --- |
+| Point | `style.fill` (unused for the marker body), `style.stroke` = marker colour, `style.stroke_px` = diameter px, `shape` (`Disc`/`Square`/`Diamond`), `size_px`, `emphasis`, `layer`, `groups`, `enabled`/`visible`, `label` |
+| Line | `style.stroke` = colour, `style.stroke_px` = width px, **`dash` (`Solid`/`Dashed{dash_m,gap_m}`/`Dotted{dash_m,gap_m}`)**, `points`, `emphasis`, `layer`, `groups`, `enabled`/`visible`, `label` |
+| Area | `style.fill`, `style.stroke`, `style.stroke_px`, **`dash` for the outline**, **`fill_style` (`Solid`/`Hatch{spacing_px,thickness_px,angle_deg}`/`CrossHatch{…}`/`Dots{spacing_px,radius_px}`)**, `ring`, `emphasis`, `layer`, `groups`, `enabled`/`visible`, `label` |
+| Icon | `asset` (PNG/SVG slot), `tint`, `icon` glyph index, `size_px`, `rotation_deg`, `style.stroke` = glyph colour, `emphasis`, `layer`, `groups`, `enabled`/`visible`, `label` |
+| Label | `text`, `title`, `rows`/`columns`, `mode` (`Simple`/`Detail`), `offset_px`, `visible`, `leader`, `font_px`, `title_px`, `padding`, `plate`, `border`, `text_color`, `title_color`, `leader_color`, `leader_px`, `style` |
+| Layer | `order`, `enabled`, `visible`, `opacity`, `name`, `locked` (stored; drawing follows `enabled`/`visible`/`opacity`) |
+| Group | `enabled`, `visible`, `name` |
+
+### Stroke patterns and fill patterns
+
+`DashStyle` and `FillStyle` live in `src/scene/plot/element.rs` and are exposed as
+`LineElement::set_dash` / `AreaElement::set_dash` / `AreaElement::set_fill_style`:
+
+```rust
+document.element_mut(corridor).map(|element| match element {
+    PlotElement::Line(line) => line.set_dash(DashStyle::Dashed {
+        dash_m: 9_000.0,   // painted length, in metres along the ground
+        gap_m: 6_000.0,
+    }),
+    _ => {}
+});
+document.element_mut(zone).map(|element| match element {
+    PlotElement::Area(area) => {
+        area.set_dash(DashStyle::Dotted { dash_m: 2_000.0, gap_m: 3_000.0 });
+        area.set_fill_style(FillStyle::Hatch {
+            spacing_px: 18.0,   // screen-space, so it holds at every zoom
+            thickness_px: 1.5,
+            angle_deg: 45.0,
+        });
+    }
+    _ => {}
+});
+```
+
+- Dash lengths are authored in **metres along the path**; the line shader converts
+  them with each segment's own pixel-per-metre ratio, so the dashes keep their
+  on-screen size while the phase still accumulates in world units across joins
+  (`PlotLineInstance::params = [style, dash_m, gap_m, phase_m]`).
+- Fill patterns are **screen-space** (`PlotVertex::params = [style, spacing_px,
+  thickness_or_radius_px, angle_radians]`), so a hatch does not swim when zooming
+  and reads the same on the 2D plane and on the globe. Pattern strokes are drawn
+  at 1.6× the fill alpha so they stay visible over the body colour.
+- `Dotted` on a line uses the ribbon's cross coordinate too, so short dashes render
+  as round dots rather than squares.
+
+Known gaps in the style surface (deliberately not implemented yet): per-vertex
+colour gradients, label text alignment and multi-line wrapping beyond the table
+rows, icon nine-slice/anchor offsets, and per-element blend modes beyond alpha.
+
+### Icon resources
+
+Icons are images rasterised into the label atlas, so a scene keeps one text draw
+call regardless of how many distinct icons it uses.
+
+```
+cargo run -p ew_gis -- --mode 2d --icon sam=target\ew-acceptance\icons\sam.svg `
+    --icon cvn=target\ew-acceptance\icons\cvn.png --icon-dir target\ew-acceptance\icons
+```
+
+- `--icon NAME=PATH` binds one named resource (repeatable); `--icon-dir DIR` loads
+  every `.png`, `.jpg`, `.jpeg`, `.webp` and `.svg` in a directory (sorted by path).
+- PNG/JPEG/WebP go through `image`, SVG through `resvg` + `tiny-skia`; every
+  resource is fitted into a 128 px square (`ICON_PX`) before packing.
+- `PlotDocument::assign` cycles the loaded resources over icon elements in draw
+  order; `IconElement::set_asset(uv_index)` pins one explicitly and
+  `set_tint(Some(colour))` recolours a monochrome resource.
+
+Interaction: left click selects the topmost element (labels first, then points,
+icons, lines and areas), hovering highlights it, `Shift` + left drag rubber-bands a
+box selection (`--box-drag` keeps the marquee in an acceptance screenshot), dragging
+a label moves its `offset_px` and its leader line follows, and `Esc` clears the
+selection. The acceptance shots are `plot-marquee-2d.png` and `plot-select-2d.png`.
+
+Measured on this machine (debug build, 1600×900): tessellating 10 000 points takes
+~3 ms, clicking is O(drawn elements) with no GPU readback, and the demo document
+reports `draw_calls=13` (base map, icons, text plus ten plot ranges across three
+layers).
+
+Geometry is uploaded as batch ranges grouped by `(layer order, kind phase)`, so a
+low-order layer paints underneath a high-order one even when the two use different
+primitives: the demo's purple `markers` area (order 5) covers the blue `bases`
+area (order −10). Lines and points keep their fixed lift above fills, so a line is
+always visible over an area regardless of layer order.
+
+`EW_GIS_PLOT_LAYERS=1` also converts the legacy `DemoShapes` (Shapefile, GeoJSON
+and MVT import results) into `PlotElement`s on an `imported` layer through
+`PlotDocument::import_shapes`, so one model owns every shape; the old shape path
+is kept only for the built-in demo when the flag is off.
+
 ## Known limitations
+
+- **Plotting stage**: the element/layer/group model, per-layer draw ranges,
+  `enabled` + `visible` gating, emphasis, label data, icons, labels with
+  declutter/leader/drag, box selection and element click/hover are in place, and
+  imported Shapefile/GeoJSON shapes are converted into `PlotElement`s when the
+  layer model is enabled. Still open: live MVT tile updates keep replacing legacy
+  shape lists rather than mutating elements, and detail tables are fixed-width
+  rather than column-aligned.
 
 - **WMS nodata**: some global layers (e.g. GIBS Blue Marble) return fully
   transparent pixels in a few-degree band next to ±180°. Tiles and the globe now
@@ -488,6 +663,9 @@ records straight into its swapchain texture without a readback.
 | `target/ew-acceptance/2d-world-max.png` | the zoom-out limit: one world exactly fills the viewport width (360° of longitude), letterboxed at the poles |
 | `target/ew-acceptance/2d-world-max-seam.png` | the same limit centred on 180°: the seam runs down the middle and no second world is drawn |
 | `target/ew-acceptance/2d-world-max-panned.png` | dragging at the limit keeps the span at 360°: the map slides, the width never grows |
+| `target/ew-acceptance/plot-styles-2d.png` | element styles: 45° hatch inside the AOR area, a dashed corridor, a cross-hatched overlay with a dotted outline, icon resources, styled labels and the three marker shapes |
+| `target/ew-acceptance/plot-icons-2d.png` | SVG and PNG icon resources sharing the label atlas, plus the styled detail-table label |
+| `target/ew-acceptance/plot-icons-3d.png` | the same icons, labels and marker shapes on the globe |
 | `target/ew-gis-imagery-single-2d.png` | Blue Marble world image as the single provider, 2D |
 | `target/ew-gis-imagery-single-3d.png` | the same single image on the WGS84 globe |
 | `target/ew-gis-vector-2d.png` | imported GeoJSON (3 points, 1 line, 1 polygon), 2D |

@@ -21,9 +21,12 @@ struct Camera {
 struct LineInstance {
     // xyz = segment start, w = half width in pixels.
     @location(0) a: vec4<f32>,
-    // xyz = segment end, w unused (reserved for dashes).
+    // xyz = segment end; w unused.
     @location(1) b: vec4<f32>,
     @location(2) color: vec4<f32>,
+    // x = style (0 solid, 1 dashed, 2 dotted), y = dash metres, z = gap metres,
+    // w = phase in metres accumulated along the polyline.
+    @location(3) params: vec4<f32>,
 };
 
 struct VsOut {
@@ -31,6 +34,10 @@ struct VsOut {
     // -1..1 across the ribbon, used for the analytic edge fade.
     @location(0) edge: f32,
     @location(1) color: vec4<f32>,
+    // Pixel distance along the segment (0 at the start, length_px at the end).
+    @location(2) along_px: f32,
+    // Flat: x = style, y = painted length px, z = period px, w = phase px.
+    @location(3) @interpolate(flat) dash: vec4<f32>,
 };
 
 @vertex
@@ -79,6 +86,21 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32, instance: LineInstance) -> 
         base.w,
     );
     out.edge = corner.y;
+
+    // Dash lengths are authored in metres; converting them with this segment's
+    // own pixel-per-metre ratio keeps the pattern the same width on screen at
+    // any zoom while the phase still accumulates in world units on the CPU.
+    let world_length = max(distance(instance.a.xyz, instance.b.xyz), 1.0e-3);
+    let px_per_m = length_px / world_length;
+    let painted = max(instance.params.y * px_per_m, 1.0);
+    let period = painted + max(instance.params.z * px_per_m, 1.0);
+    out.along_px = select(0.0, length_px, at_end);
+    out.dash = vec4<f32>(
+        instance.params.x,
+        painted,
+        period,
+        instance.params.w * px_per_m,
+    );
     return out;
 }
 
@@ -88,6 +110,27 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // so the derivative of `edge` is one pixel worth of ribbon.
     let aa = max(fwidth(in.edge), 1.0e-4);
     let alpha = 1.0 - smoothstep(1.0 - aa, 1.0, abs(in.edge));
+    let style = in.dash.x;
+    if (style > 0.5) {
+        let period = max(in.dash.z, 2.0);
+        let painted = clamp(in.dash.y, 1.0, period);
+        let phase_px = fract((in.along_px + in.dash.w) / period) * period;
+        if (style < 1.5) {
+            // Dashed: transparent in the gap.
+            if (phase_px > painted) {
+                discard;
+            }
+        } else {
+            // Dotted: one round dot per period, centred in the painted window,
+            // so a short dash reads as a dot across the ribbon width too.
+            let radius = max(painted * 0.5, 0.75);
+            let dx = (phase_px - painted * 0.5) / radius;
+            let dy = in.edge * (in.dash.y * 0.5) / radius;
+            if (dx * dx + dy * dy > 1.0) {
+                discard;
+            }
+        }
+    }
     let color = vec4<f32>(in.color.rgb, in.color.a * alpha);
     if (color.a < 0.004) {
         discard;

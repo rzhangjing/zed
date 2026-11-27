@@ -87,22 +87,25 @@ pub const GLOBE_ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array
 ];
 
 /// Fill vertices: world position + colour.
-const PLOT_FILL_ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![
+const PLOT_FILL_ATTRIBUTES: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
     0 => Float32x3,
-    1 => Float32x4,
-];
-
-/// Line instances: `a` (xyz + half width px), `b` (xyz), colour.
-const PLOT_LINE_ATTRIBUTES: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
-    0 => Float32x4,
     1 => Float32x4,
     2 => Float32x4,
 ];
 
-/// Point instances: centre (xyz + diameter px), colour.
-const PLOT_POINT_ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![
+/// Line instances: `a` (xyz + half width px), `b` (xyz), colour, dash params.
+const PLOT_LINE_ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
     0 => Float32x4,
     1 => Float32x4,
+    2 => Float32x4,
+    3 => Float32x4,
+];
+
+/// Point instances: centre (xyz + diameter px), colour, shape params.
+const PLOT_POINT_ATTRIBUTES: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
+    0 => Float32x4,
+    1 => Float32x4,
+    2 => Float32x4,
 ];
 
 pub fn tile_instance_layout() -> wgpu::VertexBufferLayout<'static> {
@@ -289,6 +292,139 @@ pub fn create_tile_pipeline(
                 format,
                 // A WMS layer can return nodata pixels; unblended they would
                 // copy their zero alpha into the target and punch a hole.
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Viewport size for the screen-space label pass: `xy` in physical pixels,
+/// `zw` their reciprocals.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct ScreenUniform {
+    pub size: [f32; 4],
+}
+
+impl ScreenUniform {
+    pub fn new(width: f32, height: f32) -> Self {
+        Self {
+            size: [
+                width.max(1.0),
+                height.max(1.0),
+                1.0 / width.max(1.0),
+                1.0 / height.max(1.0),
+            ],
+        }
+    }
+}
+
+/// One screen-space quad: glyphs, label plates and leader lines all use it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct TextInstance {
+    /// `xy` = centre in pixels (top-left origin), `zw` = size in pixels.
+    pub center_size: [f32; 4],
+    /// `x` = rotation in radians; the rest is padding.
+    pub rot_pad: [f32; 4],
+    /// Atlas UV rect `(u0, v0, u1, v1)`; the white texel makes solid quads.
+    pub uv_rect: [f32; 4],
+    pub color: [f32; 4],
+}
+
+/// Instances for the label pipeline: centre+size, rotation, UV, colour.
+const TEXT_ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+    0 => Float32x4,
+    1 => Float32x4,
+    2 => Float32x4,
+    3 => Float32x4,
+];
+
+pub fn text_instance_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<TextInstance>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &TEXT_ATTRIBUTES,
+    }
+}
+
+/// Screen uniform + the R8 glyph atlas used by text, plates and leader lines.
+pub fn text_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("ew_gis text bind group layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    })
+}
+
+pub fn create_text_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    layout: &wgpu::PipelineLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("ew_gis text shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shaders/text.wgsl").into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("ew_gis text pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[text_instance_layout()],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            // Labels sit on top of everything they annotate; they are ordered by
+            // the declutter pass instead of the depth buffer.
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
                 blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],

@@ -21,6 +21,8 @@ struct PointInstance {
     // xyz = centre, w = marker diameter in pixels.
     @location(0) center: vec4<f32>,
     @location(1) color: vec4<f32>,
+    // x = shape: 0 disc, 1 square, 2 diamond.
+    @location(2) params: vec4<f32>,
 };
 
 struct VsOut {
@@ -28,12 +30,15 @@ struct VsOut {
     // Quad-local coordinate in [-1, 1]: the marker's signed radius.
     @location(0) local: vec2<f32>,
     @location(1) color: vec4<f32>,
+    // Flat: the shape is constant for the whole quad.
+    @location(2) @interpolate(flat) shape: f32,
 };
 
 @vertex
 fn vs_main(@builtin(vertex_index) vertex_index: u32, instance: PointInstance) -> VsOut {
     var out: VsOut;
     out.color = instance.color;
+    out.shape = instance.params.x;
 
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0),
@@ -64,13 +69,19 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32, instance: PointInstance) ->
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let radius = length(in.local);
+    // Signed radius per shape; all three fit the same [-1, 1] quad.
+    var radius = length(in.local);
+    if (in.shape > 0.5 && in.shape < 1.5) {
+        radius = max(abs(in.local.x), abs(in.local.y));
+    } else if (in.shape >= 1.5) {
+        radius = abs(in.local.x) + abs(in.local.y);
+    }
     let aa = max(fwidth(radius), 1.0e-4);
-    let disc = 1.0 - smoothstep(1.0 - aa, 1.0, radius);
+    let mask = 1.0 - smoothstep(1.0 - aa, 1.0, radius);
     // A slightly darker rim keeps bright markers readable on light tiles.
     let rim = smoothstep(0.62 - aa, 0.62 + aa, radius) * 0.85;
     let body = mix(in.color.rgb, in.color.rgb * 0.35 + vec3<f32>(0.05, 0.07, 0.09), rim);
-    let color = vec4<f32>(body, in.color.a * disc);
+    let color = vec4<f32>(body, in.color.a * mask);
     if (color.a < 0.004) {
         discard;
     }

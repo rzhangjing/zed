@@ -9,6 +9,7 @@
 pub mod globe;
 pub mod globe_mesh;
 pub mod icons;
+pub mod labels;
 pub mod mvt_layer;
 pub mod pick;
 pub mod plane;

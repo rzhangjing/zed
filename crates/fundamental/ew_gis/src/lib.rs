@@ -23,5 +23,6 @@ pub mod math;
 pub mod render;
 pub mod scene;
 pub mod screenshot;
+pub mod text;
 pub mod tiles;
 pub mod viewer;

@@ -24,3 +24,10 @@ geojson = "0.24"
 # command-stream reader) is needed, so the default GeoJSON/WKT/SVG converters
 # stay out of the build.
 geozero = { version = "0.15", default-features = false, features = ["with-mvt"] }
+# Label text: shaping, fallback and glyph rasterisation for the label pass.
+cosmic-text = "0.12"
+# Rasterise vector icons into the icon atlas at runtime; raster icons (PNG) go
+# through `image`. Icons are small and cached by name, so this stays cheap.
+resvg = { version = "0.46", default-features = false, features = ["text", "memmap-fonts"] }
+tiny-skia = "0.11"
+
